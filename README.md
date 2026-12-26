@@ -1,20 +1,25 @@
-<p align="center">
-  <img src="assets/icon.svg" width="84" height="84" alt="VSubFlow Logo" />
+<p align="center">  
+  <img src="assets/icon.svg" width="84" height="84" alt="VSubFlow Logo" />  
 </p>
 
 <h1 align="center">VSubFlow</h1>
 
-<p align="center">
-  <strong>面向 Windows 的一体化 AI 音视频字幕转写、双语翻译、画面实时调样式、成片导出与桌面悬浮字幕工作台</strong><br />
-  All-in-one Windows AI subtitle workbench: video &amp; web audio transcription, bilingual translation, on-video WYSIWYG style studio, media export, and click-through desktop overlay.
+<p align="center">  
+  **面向 Windows 的一体化 AI 音视频字幕转写、双语翻译、画面实时调样式、成片导出与桌面悬浮字幕工作台**  
+  
+  All-in-one Windows AI subtitle workbench: video \&amp; web audio transcription, bilingual translation, on-video WYSIWYG style studio, media export, and click-through desktop overlay.  
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/UI-PySide6%20Fluent-0078D4?logo=qt&logoColor=white" alt="PySide6 Fluent" />
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-00A4EF?logo=windows&logoColor=white" alt="Windows 10/11" />
-  <img src="https://img.shields.io/badge/License-GPL--3.0-E85D2A" alt="License GPL-3.0" />
+<p align="center">  
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python\&logoColor=white" alt="Python 3.11+" />  
+  <img src="https://img.shields.io/badge/UI-PySide6%20Fluent-0078D4?logo=qt\&logoColor=white" alt="PySide6 Fluent" />  
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-00A4EF?logo=windows\&logoColor=white" alt="Windows 10/11" />  
+  <img src="https://img.shields.io/badge/License-GPL--3.0-E85D2A" alt="License GPL-3.0" />  
 </p>
+
+## 为什么做这个工具
+
+平时黑听管人的时候总想着要是那些听不懂的日语能有翻译用悬浮窗的形式出现在桌面上就好了，这样就可以又安心打游戏又黑听又知道说的是什么了，然后就顺手把一些要做切片熟肉的需求加进去了
 
 ---
 
@@ -34,31 +39,27 @@
 ## 界面预览 / Screenshots
 
 ### 播放器画面叠字 & 旁侧实时样式工坊
+
 ![Player On-Video Subtitle Studio](docs/screenshots/player-onvideo.png)
 
 ### 纯音频 Studio 舞台（声波可视化 + 同步双语歌词）
+
 ![Audio Studio Stage](docs/screenshots/audio-stage.png)
 
 ### 浅色模式转写工作台（视频 / 网页音频双模 + 悬停式提示）
+
 ![Light Transcribe Workbench](docs/screenshots/transcribe-light.png)
 
 ### 桌面悬浮字幕工坊 & 多格式成片导出
-<table>
-  <tr>
-    <td width="60%">
-      <img src="docs/screenshots/overlay-workshop.png" alt="Overlay Style Workshop" />
-    </td>
-    <td width="40%">
-      <img src="docs/screenshots/export-dialog.png" alt="Export Media Dialog" />
-    </td>
-  </tr>
-</table>
+
+<table><tr><td><img src="docs/screenshots/overlay-workshop.png" alt="Overlay Style Workshop" data-type="Image"></td><td><img src="docs/screenshots/export-dialog.png" alt="Export Media Dialog" data-type="Image"></td></tr></table>
 
 ---
 
 ## 快速上手 / Quick Start
 
 ### 1. 环境准备
+
 - **操作系统**：Windows 10 / 11 (64-bit)
 - **Python**：3.11 ~ 3.13（安装时请勾选 `Add python.exe to PATH`）
 - **FFmpeg**（必需，用于音轨提取、HLS 音频封装与成片压制）：
@@ -78,6 +79,7 @@ cd vsubflow
 2. **双击运行 `启动 VSubFlow.bat`**（或在终端运行 `.venv\Scripts\python.exe run.py`）即可启动桌面客户端。
 
 > **手动命令行安装（可选）**
+>
 > ```powershell
 > python -m venv .venv
 > .venv\Scripts\pip install -r requirements.txt
@@ -91,24 +93,26 @@ cd vsubflow
 ## 翻译引擎配置 / Translation Setup
 
 ### 方式 A：云端 API / 第三方中转站（最省心）
+
 进入左侧 **「模型」** 页 → 点击 **「添加供应商」** → 选择预设或填写任意 OpenAI / Anthropic 兼容中转站地址与 Key → 点击 **「拉取列表」** 从下拉框直接选择模型并测试连通。
 
-| 预设名称 | 协议类型 | 默认 Endpoint | 推荐模型 |
-| :--- | :--- | :--- | :--- |
-| DeepSeek | OpenAI 兼容 | `https://api.deepseek.com/v1` | `deepseek-chat` |
-| 通义千问 (DashScope) | OpenAI 兼容 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` |
-| 智谱 GLM | OpenAI 兼容 | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` |
-| Moonshot (Kimi) | OpenAI 兼容 | `https://api.moonshot.cn/v1` | `moonshot-v1-8k` |
-| 硅基流动 (SiliconFlow) | OpenAI 兼容 | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-7B-Instruct` |
-| Gemini (OpenAI 兼容) | OpenAI 兼容 | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash` |
-| OpenAI | OpenAI 兼容 | `https://api.openai.com/v1` | `gpt-4o-mini` |
-| OpenRouter | OpenAI 兼容 | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash` |
-| Claude (Anthropic) | Anthropic Messages | `https://api.anthropic.com/v1` | `claude-3-5-haiku-latest` |
-| 本地 Ollama / LM Studio | OpenAI 兼容 | `http://127.0.0.1:11434/v1` / `:1234/v1` | 本地模型（无需 Key） |
+| 预设名称                  | 协议类型               | 默认 Endpoint                                               | 推荐模型                       |
+| :-------------------- | :----------------- | :-------------------------------------------------------- | :------------------------- |
+| DeepSeek              | OpenAI 兼容          | `https://api.deepseek.com/v1`                             | `deepseek-chat`            |
+| 通义千问 (DashScope)      | OpenAI 兼容          | `https://dashscope.aliyuncs.com/compatible-mode/v1`       | `qwen-plus`                |
+| 智谱 GLM                | OpenAI 兼容          | `https://open.bigmodel.cn/api/paas/v4`                    | `glm-4-flash`              |
+| Moonshot (Kimi)       | OpenAI 兼容          | `https://api.moonshot.cn/v1`                              | `moonshot-v1-8k`           |
+| 硅基流动 (SiliconFlow)    | OpenAI 兼容          | `https://api.siliconflow.cn/v1`                           | `Qwen/Qwen2.5-7B-Instruct` |
+| Gemini (OpenAI 兼容)    | OpenAI 兼容          | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash`         |
+| OpenAI                | OpenAI 兼容          | `https://api.openai.com/v1`                               | `gpt-4o-mini`              |
+| OpenRouter            | OpenAI 兼容          | `https://openrouter.ai/api/v1`                            | `google/gemini-2.5-flash`  |
+| Claude (Anthropic)    | Anthropic Messages | `https://api.anthropic.com/v1`                            | `claude-3-5-haiku-latest`  |
+| 本地 Ollama / LM Studio | OpenAI 兼容          | `http://127.0.0.1:11434/v1` / `:1234/v1`                  | 本地模型（无需 Key）               |
 
 > 即使中转站地址省略了 `/v1`，VSubFlow 也会自动尝试补全 `/v1` 重试，并自动兼容 Anthropic 思考模型响应块与 `<think>` 标签清理。
 
 ### 方式 B：本地免费离线 GalTransl (`llama.cpp`)
+
 1. 从 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下载 Windows 版本（如 CUDA 版），将 `llama-server.exe` 及同目录 DLL 放入 `data/llamacpp/bin/`（或在「设置」页手动指定路径）。
 2. 下载 GalTransl / Sakura 等日译中 `.gguf` 模型文件，放入 `data/models/galtransl/` 或在「模型」页点击 **「选择 GGUF 模型…」** 指定。
 3. 点击 **「启动服务」**，或保持「当前翻译模型」为本地 GalTransl，转写时将自动按需拉起。
@@ -127,6 +131,7 @@ cd vsubflow
 本项目基于 **GNU General Public License v3.0 ([LICENSE](LICENSE))** 开源发布，与 `PySide6` 及 `PySide6-Fluent-Widgets` 社区版协议完全兼容。
 
 感谢以下优秀开源项目：
+
 - [PySide6 (Qt for Python)](https://doc.qt.io/qtforpython-6/) & [PySide6-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets)
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) & [FFmpeg](https://ffmpeg.org/)
