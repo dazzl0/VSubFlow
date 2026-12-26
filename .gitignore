@@ -1,0 +1,51 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime data, user config, caches, local models & binaries
+data/
+*.lnk
+*.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+*.spec
+
+# IDE / OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Large model weights & media files
+*.gguf
+*.bin
+*.onnx
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.ogg
+*.aac
+*.opus
+*.wma
+
+# Keep tracked assets and documentation screenshots
+!assets/
+!assets/**
+!docs/screenshots/
+!docs/screenshots/*.png
