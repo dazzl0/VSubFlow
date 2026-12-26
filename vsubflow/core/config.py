@@ -391,6 +391,7 @@ class ConfigStore:
         if not isinstance(entry, dict):
             return self.recent_tasks()
         rec = dict(entry)
+        task_id = str(rec.get("task_id") or "").strip().lower()
         media_key = str(rec.get("media_path") or "").strip().lower()
         srt_key = str(rec.get("srt_path") or "").strip().lower()
         rec.setdefault("timestamp", int(time.time()))
@@ -398,9 +399,13 @@ class ConfigStore:
         existing = self.recent_tasks()
         filtered: list[dict[str, Any]] = []
         for item in existing:
+            itid = str(item.get("task_id") or "").strip().lower()
             im = str(item.get("media_path") or "").strip().lower()
             isr = str(item.get("srt_path") or "").strip().lower()
-            if im == media_key and isr == srt_key:
+            if task_id and itid:
+                if itid == task_id:
+                    continue
+            elif not task_id and not itid and im == media_key and isr == srt_key:
                 continue
             filtered.append(item)
 

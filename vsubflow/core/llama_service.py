@@ -115,8 +115,10 @@ class LlamaService:
                 self._last_error = "未找到本地 GalTransl .gguf 模型文件，请在「模型」页选择"
                 return False, self._last_error
 
-            ngl = str(int((cfg or {}).get("llama_gpu_layers") or 99))
-            ctx = str(int((cfg or {}).get("llama_ctx_size") or 8192))
+            ngl_raw = (cfg or {}).get("llama_gpu_layers")
+            ctx_raw = (cfg or {}).get("llama_ctx_size")
+            ngl = str(99 if ngl_raw is None else int(ngl_raw))
+            ctx = str(8192 if ctx_raw is None else int(ctx_raw))
             args = [
                 bin_path,
                 "-m", model_path,

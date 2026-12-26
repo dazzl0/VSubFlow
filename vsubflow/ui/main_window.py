@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtWidgets import QMessageBox
 from qfluentwidgets import (
     FluentIcon,
     FluentWindow,
@@ -17,6 +18,7 @@ from qfluentwidgets import (
 
 from ..core.config import ConfigStore
 from ..core.downloader import burn_subtitles
+from ..core.file_ops import paths_refer_to_same_file
 from ..core.llama_service import LlamaService
 from ..core.pipeline import TaskResult, TranscribeWorker
 from ..core.tools import find_ffmpeg
@@ -351,6 +353,23 @@ class MainWindow(FluentWindow):
         suffix = "-softsub.mp4" if soft_sub else "-subbed.mp4"
         out_dir = self.cfg_store.output_dir()
         out_file = str(out_dir / f"{Path(video_path).stem}{suffix}")
+        out_p = Path(out_file)
+        if out_p.suffix.lower() != ".mp4":
+            InfoBar.error("路径无效", "输出视频扩展名必须为 .mp4", duration=4000, position=InfoBarPosition.TOP, parent=self)
+            return
+        if paths_refer_to_same_file(video_path, out_p):
+            InfoBar.error("路径冲突", "输出路径不能与源视频文件相同", duration=4500, position=InfoBarPosition.TOP, parent=self)
+            return
+        if out_p.exists():
+            ans = QMessageBox.question(
+                self,
+                "确认覆盖文件",
+                f"目标文件已存在：\n{out_p}\n\n是否覆盖？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         bw = _BurnWorker(
             video_path,
             srt_path,

@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QSplitter,
     QStackedWidget,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -49,6 +50,53 @@ from ..theme import attach_hover_tip, make_divider, make_info_tip, tokens
 from ..video_stage import VideoSubtitleStage
 
 _AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".opus", ".wma")
+
+CUE_INDEX_ROLE = Qt.ItemDataRole.UserRole
+CUE_RAW_TEXT_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+def _format_cue_display(start_sec: float, raw_text: str) -> str:
+    return f"[{format_short_time(start_sec)}]  {raw_text}"
+
+
+class _CueItemDelegate(QStyledItemDelegate):
+    """Inline multiline editor backed by CUE_RAW_TEXT_ROLE (decoupled from DisplayRole)."""
+
+    def createEditor(self, parent, option, index):
+        editor = QPlainTextEdit(parent)
+        editor.setTabChangesFocus(True)
+        editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        editor.installEventFilter(self)
+        return editor
+
+    def setEditorData(self, editor, index):
+        raw = index.data(CUE_RAW_TEXT_ROLE)
+        if raw is None:
+            raw = ""
+        editor.setPlainText(str(raw))
+        editor.selectAll()
+
+    def setModelData(self, editor, model, index):
+        text = editor.toPlainText().strip()
+        model.setData(index, text, CUE_RAW_TEXT_ROLE)
+
+    def updateEditorGeometry(self, editor, option, index):
+        rect = option.rect
+        rect.setHeight(max(rect.height(), 56))
+        editor.setGeometry(rect)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if isinstance(obj, QPlainTextEdit) and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            mods = event.modifiers()
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (mods & Qt.KeyboardModifier.ShiftModifier):
+                self.commitData.emit(obj)
+                self.closeEditor.emit(obj, QStyledItemDelegate.EndEditHint.NoHint)
+                return True
+            if key == Qt.Key.Key_Escape:
+                self.closeEditor.emit(obj, QStyledItemDelegate.EndEditHint.RevertModelCache)
+                return True
+        return super().eventFilter(obj, event)
 
 _FALLBACK_VIDEO_SUB_STYLE: dict[str, Any] = {
     "fontFamily": "Microsoft YaHei UI",
@@ -189,7 +237,8 @@ class PlayerPage(QWidget):
         self._duration_ms = 0
         self._seeking = False
         self._active_cue_idx = -1
-        self._offset_ms = int(cfg_store.get("subtitle_offset_ms") or 0)
+        off_raw = cfg_store.get("subtitle_offset_ms")
+        self._offset_ms = 0 if off_raw is None else int(off_raw)
         self._loading_list = False
         self._syncing_style = False
         self._active_tab = 0
@@ -197,7 +246,8 @@ class PlayerPage(QWidget):
         # Media stack
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
-        vol = int(cfg_store.get("player_volume") or 80)
+        vol_raw = cfg_store.get("player_volume")
+        vol = 80 if vol_raw is None else int(vol_raw)
         self.audio.setVolume(max(0.0, min(1.0, vol / 100.0)))
         self.player.setAudioOutput(self.audio)
 
@@ -582,6 +632,7 @@ class PlayerPage(QWidget):
         self.cue_list = QListWidget()
         self.cue_list.setWordWrap(True)
         self.cue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.cue_list.setItemDelegate(_CueItemDelegate(self.cue_list))
         self.cue_list.itemClicked.connect(self._on_cue_clicked)
         self.cue_list.itemChanged.connect(self._on_cue_edited)
         rl.addWidget(self.cue_list, 1)
@@ -921,10 +972,9 @@ class PlayerPage(QWidget):
         self._loading_list = True
         self.cue_list.clear()
         for idx, cue in enumerate(self.index.cues):
-            ts = format_short_time(cue.start)
-            text = cue.text.replace("\n", " / ")
-            item = QListWidgetItem(f"[{ts}]  {text}")
-            item.setData(Qt.ItemDataRole.UserRole, idx)
+            item = QListWidgetItem(_format_cue_display(cue.start, cue.text))
+            item.setData(CUE_INDEX_ROLE, idx)
+            item.setData(CUE_RAW_TEXT_ROLE, cue.text)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
             self.cue_list.addItem(item)
         self._loading_list = False
@@ -967,25 +1017,33 @@ class PlayerPage(QWidget):
     def _on_cue_edited(self, item: QListWidgetItem) -> None:
         if self._loading_list:
             return
-        idx = item.data(Qt.ItemDataRole.UserRole)
+        idx = item.data(CUE_INDEX_ROLE)
         if not (isinstance(idx, int) and 0 <= idx < len(self.index.cues)):
             return
-        raw = item.text()
-        if "]" in raw:
-            raw = raw.split("]", 1)[1].strip()
-        raw = raw.replace(" / ", "\n").strip()
         old = self.index.cues[idx]
         ts = format_short_time(old.start)
-        final_text = raw if raw else old.text
-        formatted = f"[{ts}]  {final_text.replace(chr(10), ' / ')}"
-        if item.text() != formatted:
+        prefix = f"[{ts}]"
+
+        raw_role = item.data(CUE_RAW_TEXT_ROLE)
+        if raw_role is not None and str(raw_role) != old.text:
+            candidate = str(raw_role).replace("\r\n", "\n").strip()
+        else:
+            disp = item.text().replace("\r\n", "\n")
+            if disp.startswith(prefix):
+                disp = disp[len(prefix):]
+            candidate = disp.strip()
+
+        final_text = candidate if candidate else old.text
+        formatted = _format_cue_display(old.start, final_text)
+        if item.text() != formatted or item.data(CUE_RAW_TEXT_ROLE) != final_text:
             self._loading_list = True
             try:
+                item.setData(CUE_RAW_TEXT_ROLE, final_text)
                 item.setText(formatted)
             finally:
                 self._loading_list = False
-        if raw and raw != old.text:
-            self.index.cues[idx] = Cue(start=old.start, end=old.end, text=raw)
+        if candidate and candidate != old.text:
+            self.index.cues[idx] = Cue(start=old.start, end=old.end, text=final_text)
             self._sync_sub_at(self.player.position() / 1000.0)
             self.cuesEdited.emit()
 

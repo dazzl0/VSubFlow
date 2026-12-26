@@ -120,12 +120,26 @@ def format_srt(cues: Iterable[Cue]) -> str:
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
-def write_srt(path: str | Path, cues: Iterable[Cue]) -> Path:
-    """Write cues to an SRT file using UTF-8."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(format_srt(cues), encoding="utf-8")
-    return p
+def write_srt(
+    path: str | Path,
+    cues: Iterable[Cue],
+    *,
+    cancel_event=None,
+    allow_empty: bool = True,
+) -> Path:
+    """Write cues atomically to an SRT file using UTF-8."""
+    from .file_ops import atomic_write_text
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("导出已取消")
+    content = format_srt(cues)
+    return atomic_write_text(
+        path,
+        content,
+        encoding="utf-8",
+        allow_empty=allow_empty,
+        cancel_event=cancel_event,
+    )
 
 
 def merge_bilingual(raw_cues: list[Cue], zh_cues: list[Cue], zh_first: bool = True) -> list[Cue]:

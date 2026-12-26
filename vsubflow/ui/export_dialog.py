@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QVBoxLayout,
     QWidget,
 )
@@ -40,9 +41,19 @@ from qfluentwidgets import (
 )
 
 from ..core.config import TMP_DIR, ConfigStore
+from ..core.file_ops import paths_refer_to_same_file
 from ..core.srt import Cue, write_srt
 from ..core.tools import find_ffmpeg
 from .theme import attach_hover_tip, build_window_qss, make_divider, make_info_tip, tokens
+
+FORMAT_EXTENSIONS: dict[str, str] = {
+    "hard_mp4": ".mp4",
+    "soft_mp4": ".mp4",
+    "ass": ".ass",
+    "srt": ".srt",
+    "lrc": ".lrc",
+    "txt": ".txt",
+}
 
 
 def _shifted_cues(cues: list[Cue], offset_ms: int) -> list[Cue]:
@@ -111,12 +122,21 @@ class _ExportWorker(QThread):
     def run(self) -> None:
         temp_srt: Path | None = None
         try:
+            if self._cancel.is_set():
+                raise InterruptedError("导出已取消")
+            if self._media_path and paths_refer_to_same_file(self._output_path, self._media_path):
+                raise RuntimeError("输出路径不能与源媒体文件相同")
             self._output_path.parent.mkdir(parents=True, exist_ok=True)
             fmt = self._fmt
 
             if fmt == "srt":
                 self.progressChanged.emit(0.4, "正在写入 SRT 字幕…")
-                res = write_srt(self._output_path, self._cues)
+                res = write_srt(
+                    self._output_path,
+                    self._cues,
+                    cancel_event=self._cancel,
+                    allow_empty=False,
+                )
                 self.progressChanged.emit(1.0, "SRT 字幕导出完成")
                 self.finishedOk.emit(str(res))
                 return
@@ -124,7 +144,12 @@ class _ExportWorker(QThread):
             if fmt == "lrc":
                 from ..core.ass_export import write_lrc
                 self.progressChanged.emit(0.4, "正在写入 LRC 歌词…")
-                res = write_lrc(self._output_path, self._cues)
+                res = write_lrc(
+                    self._output_path,
+                    self._cues,
+                    cancel_event=self._cancel,
+                    allow_empty=False,
+                )
                 self.progressChanged.emit(1.0, "LRC 歌词导出完成")
                 self.finishedOk.emit(str(res))
                 return
@@ -132,7 +157,13 @@ class _ExportWorker(QThread):
             if fmt == "txt":
                 from ..core.ass_export import write_txt
                 self.progressChanged.emit(0.4, "正在写入纯文本…")
-                res = write_txt(self._output_path, self._cues, with_timestamps=self._with_timestamps)
+                res = write_txt(
+                    self._output_path,
+                    self._cues,
+                    with_timestamps=self._with_timestamps,
+                    cancel_event=self._cancel,
+                    allow_empty=False,
+                )
                 self.progressChanged.emit(1.0, "纯文本导出完成")
                 self.finishedOk.emit(str(res))
                 return
@@ -140,6 +171,8 @@ class _ExportWorker(QThread):
             if fmt == "ass":
                 from ..core.ass_export import write_ass
                 self.progressChanged.emit(0.25, "正在生成 WYSIWYG 样式字幕 (.ass)…")
+                if self._cancel.is_set():
+                    raise InterruptedError("导出已取消")
                 play_x, play_y = 1920, 1080
                 if self._media_path and Path(self._media_path).is_file() and self._ffmpeg_path and not self._is_audio:
                     try:
@@ -156,6 +189,8 @@ class _ExportWorker(QThread):
                     self._style,
                     play_res_x=play_x,
                     play_res_y=play_y,
+                    cancel_event=self._cancel,
+                    allow_empty=False,
                 )
                 self.progressChanged.emit(1.0, "ASS 样式字幕导出完成")
                 self.finishedOk.emit(str(res))
@@ -467,6 +502,31 @@ class ExportMediaDialog(QDialog):
         self._sync_format_state()
         if not self._user_edited_path:
             self._suggest_output_path()
+        else:
+            self._sync_path_extension()
+
+    def _expected_extension(self, fmt: str | None = None) -> str:
+        return FORMAT_EXTENSIONS.get(fmt or self.selected_format(), ".mp4")
+
+    def _sync_path_extension(self) -> None:
+        cur = self.path_edit.text().strip()
+        if not cur:
+            self._suggest_output_path()
+            return
+        expected = self._expected_extension()
+        p = Path(cur)
+        if p.suffix.lower() != expected:
+            self.path_edit.setText(str(p.with_suffix(expected)))
+
+    def _confirm_overwrite(self, target: Path) -> bool:
+        ans = QMessageBox.question(
+            self,
+            "确认覆盖文件",
+            f"目标文件已存在：\n{target}\n\n是否覆盖？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
 
     def _sync_format_state(self) -> None:
         fmt = self.selected_format()
@@ -505,8 +565,12 @@ class ExportMediaDialog(QDialog):
         cur = self.path_edit.text().strip() or str(self.cfg_store.output_dir())
         path, _ = QFileDialog.getSaveFileName(self, "选择导出文件路径", cur, filters.get(fmt, "所有文件 (*.*)"))
         if path:
+            p = Path(path)
+            expected = self._expected_extension(fmt)
+            if p.suffix.lower() != expected:
+                p = p.with_suffix(expected)
             self._user_edited_path = True
-            self.path_edit.setText(path)
+            self.path_edit.setText(str(p))
 
     def _set_running(self, running: bool) -> None:
         self.btn_start.setEnabled(not running)
@@ -540,9 +604,23 @@ class ExportMediaDialog(QDialog):
             return
 
         fmt = self.selected_format()
+        expected_ext = self._expected_extension(fmt)
+        out_p = Path(out_path)
+        if out_p.suffix.lower() != expected_ext:
+            self.status_label.setText(f"输出文件扩展名必须为 {expected_ext}，请修正路径后再导出")
+            return
+
+        if self._media_path and paths_refer_to_same_file(out_p, self._media_path):
+            self.status_label.setText("输出路径不能与源媒体文件相同，请更换保存位置")
+            return
+
         ffmpeg = find_ffmpeg(self.cfg_store.data)
         if fmt in ("hard_mp4", "soft_mp4") and (not ffmpeg or not Path(ffmpeg).is_file()):
             self.status_label.setText("未找到 ffmpeg，请在「设置」页配置路径")
+            return
+
+        if out_p.exists() and not self._confirm_overwrite(out_p):
+            self.status_label.setText("已取消覆盖已有文件")
             return
 
         self.btn_open_dir.setVisible(False)
@@ -550,7 +628,8 @@ class ExportMediaDialog(QDialog):
         self.status_label.setText("正在启动导出任务…")
         self._set_running(True)
 
-        crf = int(self.cmb_quality.currentData() or 20)
+        crf_raw = self.cmb_quality.currentData()
+        crf = 20 if crf_raw is None else int(crf_raw)
         title = Path(self._media_path).stem if self._media_path else ""
 
         w = _ExportWorker(

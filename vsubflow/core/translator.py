@@ -9,10 +9,12 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .. import __version__
 from .srt import Cue
+from .task_store import classify_task_error
 
 BATCH_SIZE = 20
-_USER_AGENT = "VSubFlow/1.0"
+_USER_AGENT = f"VSubFlow/{__version__}"
 _THINK_CLOSED_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _THINK_UNCLOSED_RE = re.compile(r"<think>[\s\S]*$", re.IGNORECASE)
 _TRANSIENT_ERRORS = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError)
@@ -164,20 +166,39 @@ def build_system_prompt(extra_info: str = "", target_lang: str = "简体中文")
     return base
 
 
+_LIST_ITEM_RE = re.compile(r"^(?P<num>\d{1,3})(?:(?:\.\s+)|(?:[、\)\]]\s*))(?P<body>.+)$")
+
+
 def clean_translation_output(raw: str) -> list[str]:
-    """Strip <think> blocks, markdown fences, empty lines, and accidental leading numbering."""
+    """Strip <think> blocks, markdown fences, empty lines, and sequential 1-based list numbering."""
     out = _strip_think_tags(raw)
     if out.startswith("```"):
         out = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", out)
         out = re.sub(r"\n?```$", "", out)
-    cleaned: list[str] = []
-    for ln in out.splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        m = re.match(r"^\d{1,3}[.、\)\]]\s*(.+)$", s)
-        cleaned.append(m.group(1).strip() if m else s)
-    return cleaned
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return lines
+
+    parsed: list[tuple[int, str] | None] = []
+    for s in lines:
+        m = _LIST_ITEM_RE.match(s)
+        if m:
+            parsed.append((int(m.group("num")), m.group("body").strip()))
+        else:
+            parsed.append(None)
+
+    sequential_matches = 0
+    for idx, entry in enumerate(parsed):
+        if entry is not None and entry[0] == idx + 1:
+            sequential_matches += 1
+
+    # Strip prefixes only when the batch genuinely looks like a 1-based sequential list
+    if parsed[0] is not None and parsed[0][0] == 1 and sequential_matches >= 2 and (sequential_matches / len(lines)) >= 0.8:
+        return [
+            entry[1] if (entry is not None and entry[0] == idx + 1) else lines[idx]
+            for idx, entry in enumerate(parsed)
+        ]
+    return lines
 
 
 def _extract_error_message(data: Any) -> str:
@@ -191,16 +212,15 @@ def _extract_error_message(data: Any) -> str:
 
 
 def _raise_for_http_status(resp: httpx.Response) -> None:
-    detail = resp.text.replace("\n", " ")[:200]
     if resp.status_code == 401:
         raise _FatalAPIError("API Key 认证失败（HTTP 401）")
     if resp.status_code == 402:
         raise _FatalAPIError("API 余额不足（HTTP 402）")
     if resp.status_code == 403:
-        raise _FatalAPIError(f"访问被拒绝或无权限（HTTP 403）：{detail}")
+        raise _FatalAPIError("访问被拒绝或无权限（HTTP 403）")
     if resp.status_code == 404:
-        raise _FatalAPIError(f"接口或模型不存在（HTTP 404）：{detail}")
-    raise RuntimeError(f"翻译接口错误 HTTP {resp.status_code}：{detail}")
+        raise _FatalAPIError("接口或模型不存在（HTTP 404）")
+    raise RuntimeError(f"翻译接口错误 HTTP {resp.status_code}")
 
 
 def _call_llm(
@@ -493,7 +513,8 @@ def translate_cues(
                 raise
             except Exception as exc:
                 if on_log:
-                    on_log(f"  批次 {i // batch_size + 1} 出错：{exc}")
+                    err = classify_task_error("translate", exc)
+                    on_log(f"  批次 {i // batch_size + 1} 出错 [{err['code']}]：{err['message']}")
                 time.sleep(0.8)
 
         if got and len(got) == len(texts):

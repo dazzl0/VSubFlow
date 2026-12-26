@@ -16,6 +16,7 @@ from urllib.parse import unquote, urljoin, urlparse
 import httpx
 
 from .config import safe_env
+from .task_store import sanitize_source_for_metadata
 
 AUDIO_EXTS: tuple[str, ...] = (".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".opus", ".wma")
 _SNIFF_EXTS: tuple[str, ...] = AUDIO_EXTS + (".m3u8",)
@@ -423,7 +424,7 @@ def _download_hls_audio(
     ])
 
     if on_log:
-        on_log(f"使用 FFmpeg 下载 HLS 音频流：{item.url}")
+        on_log(f"使用 FFmpeg 下载 HLS 音频流：{sanitize_source_for_metadata(item.url)}")
     if on_progress:
         on_progress(0.05, "正在拉取 HLS 音频流…")
 
@@ -528,7 +529,7 @@ def download_direct_audio(
 
     headers = dict(item.headers) if item.headers else _default_headers(item.url)
     if on_log:
-        on_log(f"直接下载音频：{item.url}")
+        on_log(f"直接下载音频：{sanitize_source_for_metadata(item.url)}")
 
     part_path: Path | None = None
     try:

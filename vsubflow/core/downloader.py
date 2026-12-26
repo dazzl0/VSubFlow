@@ -12,14 +12,88 @@ from typing import Any, Callable, Iterator
 from .ass_export import build_ass_text, write_ass
 from .audio_scraper import AUDIO_EXTS, is_audio_file
 from .config import DEFAULT_VIDEO_SUB_STYLE, TMP_DIR, safe_env
+from .file_ops import atomic_output, paths_refer_to_same_file
 from .srt import parse_srt
+from .task_store import sanitize_source_for_metadata, sanitize_text_for_display
+
+_VIDEO_DL_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3")
+_AUDIO_DL_EXTS = AUDIO_EXTS
+
+
+def _resolve_download_output(
+    out_dir: Path,
+    reported_lines: list[str],
+    pre_existing: set[Path],
+    allowed_exts: tuple[str, ...],
+    label: str = "媒体",
+) -> Path:
+    """Resolve and strictly validate a download output inside out_dir (no global mtime guessing)."""
+    base_dir = out_dir.resolve()
+    for raw in reversed(reported_lines):
+        s = raw.strip()
+        if not s or s.startswith("["):
+            continue
+        cand = Path(s)
+        if cand.suffix.lower() not in allowed_exts:
+            continue
+        if not cand.is_absolute() and not cand.exists():
+            continue
+        resolved = cand.resolve(strict=False)
+        if not resolved.is_relative_to(base_dir):
+            raise RuntimeError(f"下载工具报告的路径超出当前任务目录：{cand}")
+        if cand.is_file():
+            return cand
+
+    new_files = [
+        f for f in out_dir.iterdir()
+        if f.is_file()
+        and f.suffix.lower() in allowed_exts
+        and f.resolve() not in pre_existing
+    ]
+    if len(new_files) == 1:
+        return new_files[0]
+    if len(new_files) > 1:
+        raise RuntimeError(f"下载目录中出现多个候选{label}文件（{len(new_files)} 个），无法唯一确认本次产物")
+    raise RuntimeError(f"下载完成但未找到本次任务的输出{label}文件")
 
 _CREATE_FLAGS = (0x08000000 | 0x00000200) if os.name == "nt" else 0
 _PROGRESS_PREFIX = "__VSUB_PROG__"
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
 _VIDEO_RES_RE = re.compile(r",\s*([1-9]\d{1,4})x([1-9]\d{1,4})\b")
+_AUDIO_CODEC_RE = re.compile(r"audio:\s*([a-z0-9_+-]+)", re.IGNORECASE)
 _FFMPEG_TIME_RE = re.compile(r"time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
+_MP4_COPY_AUDIO_CODECS = frozenset({"aac", "mp3", "ac3", "eac3", "alac", "mp2"})
+
+
+def _build_mp4_audio_codec_args(
+    probe: dict[str, Any],
+    on_log: Callable[[str], None] | None = None,
+) -> list[str]:
+    """Copy MP4-compatible audio tracks losslessly; selectively transcode incompatible tracks to AAC."""
+    streams = probe.get("audio_streams") or []
+    if not streams:
+        return ["-c:a", "copy"]
+    incompatible = [s for s in streams if str(s.get("codec") or "").lower() not in _MP4_COPY_AUDIO_CODECS]
+    if not incompatible:
+        return ["-c:a", "copy"]
+
+    args: list[str] = []
+    transcoded_desc: list[str] = []
+    for s in streams:
+        idx = int(s["index"])
+        codec = str(s.get("codec") or "unknown").lower()
+        if codec in _MP4_COPY_AUDIO_CODECS:
+            args += [f"-c:a:{idx}", "copy"]
+        else:
+            args += [f"-c:a:{idx}", "aac", f"-b:a:{idx}", "192k"]
+            transcoded_desc.append(f"#{idx}({codec})")
+
+    if on_log and transcoded_desc:
+        on_log(
+            f"检测到与 MP4 不兼容的音轨 {', '.join(transcoded_desc)}，将保留兼容音轨无损复制并仅对该音轨转码为 AAC 192k"
+        )
+    return args
 
 
 def _kill_proc(proc: subprocess.Popen | None) -> None:
@@ -195,11 +269,12 @@ def download_video(
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tpl = str(out_dir / "%(title).80s.%(ext)s")
+    pre_existing = {f.resolve() for f in out_dir.iterdir() if f.is_file()}
+    tpl = str(out_dir / "%(title).80s_[%(id)s].%(ext)s")
     cmd = build_ytdlp_cmd(url, tpl, ytdlp_path, ffmpeg_path, cookies_browser)
 
     if on_log:
-        on_log(f"调用 yt-dlp 下载：{url.strip()}")
+        on_log(f"调用 yt-dlp 下载：{sanitize_source_for_metadata(url)}")
 
     proc = subprocess.Popen(
         cmd,
@@ -210,7 +285,7 @@ def download_video(
         creationflags=_CREATE_FLAGS,
     )
 
-    last_path = ""
+    reported_lines: list[str] = []
     try:
         assert proc.stdout is not None
         for raw in proc.stdout:
@@ -231,13 +306,9 @@ def download_video(
                 continue
             if line.startswith("[Merger]") and on_progress:
                 on_progress(0.95, "合并音视频…")
-            low = line.lower()
-            if low.endswith((".mp4", ".mkv", ".webm", ".mov", ".m4a")):
-                cand = Path(line.strip())
-                if cand.is_file():
-                    last_path = str(cand)
+            reported_lines.append(line)
             if on_log:
-                on_log(line)
+                on_log(sanitize_text_for_display(line))
         proc.wait()
     except InterruptedError:
         raise
@@ -250,19 +321,13 @@ def download_video(
     if proc.returncode != 0:
         raise RuntimeError(f"yt-dlp 下载失败（退出码 {proc.returncode}）")
 
-    if last_path and Path(last_path).is_file():
-        return Path(last_path)
-
-    # Fallback: pick newest media file in out_dir
-    files = [
-        f for f in out_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3")
-    ]
-    if files:
-        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
-        return files[0]
-
-    raise RuntimeError("下载完成但未找到输出视频文件")
+    return _resolve_download_output(
+        out_dir=out_dir,
+        reported_lines=reported_lines,
+        pre_existing=pre_existing,
+        allowed_exts=_VIDEO_DL_EXTS,
+        label="视频",
+    )
 
 
 def download_audio_only(
@@ -281,12 +346,12 @@ def download_audio_only(
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    started_at = time.time() - 1.0
-    tpl = str(out_dir / "%(title).80s.%(ext)s")
+    pre_existing = {f.resolve() for f in out_dir.iterdir() if f.is_file()}
+    tpl = str(out_dir / "%(title).80s_[%(id)s].%(ext)s")
     cmd = build_ytdlp_audio_cmd(url, tpl, ytdlp_path, ffmpeg_path, cookies_browser)
 
     if on_log:
-        on_log(f"调用 yt-dlp 提取音频：{url.strip()}")
+        on_log(f"调用 yt-dlp 提取音频：{sanitize_source_for_metadata(url)}")
 
     proc = subprocess.Popen(
         cmd,
@@ -297,7 +362,7 @@ def download_audio_only(
         creationflags=_CREATE_FLAGS,
     )
 
-    last_path = ""
+    reported_lines: list[str] = []
     try:
         assert proc.stdout is not None
         for raw in proc.stdout:
@@ -318,13 +383,9 @@ def download_audio_only(
                 continue
             if line.startswith("[ExtractAudio]") and on_progress:
                 on_progress(0.95, "转换音频格式…")
-            low = line.lower()
-            if low.endswith(AUDIO_EXTS + (".mp4", ".webm", ".mkv")):
-                cand = Path(line.strip())
-                if cand.is_file():
-                    last_path = str(cand)
+            reported_lines.append(line)
             if on_log:
-                on_log(line)
+                on_log(sanitize_text_for_display(line))
         proc.wait()
     except InterruptedError:
         raise
@@ -337,20 +398,13 @@ def download_audio_only(
     if proc.returncode != 0:
         raise RuntimeError(f"yt-dlp 提取音频失败（退出码 {proc.returncode}）")
 
-    if last_path and Path(last_path).is_file():
-        return Path(last_path)
-
-    files = [
-        f for f in out_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in AUDIO_EXTS and f.stat().st_mtime >= started_at
-    ]
-    if not files:
-        files = [f for f in out_dir.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_EXTS]
-    if files:
-        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
-        return files[0]
-
-    raise RuntimeError("音频提取完成但未找到输出音频文件")
+    return _resolve_download_output(
+        out_dir=out_dir,
+        reported_lines=reported_lines,
+        pre_existing=pre_existing,
+        allowed_exts=_AUDIO_DL_EXTS + (".mp4", ".webm", ".mkv"),
+        label="音频",
+    )
 
 
 def probe_media_info(media_path: Path | str, ffmpeg_path: str) -> dict[str, Any]:
@@ -362,6 +416,7 @@ def probe_media_info(media_path: Path | str, ffmpeg_path: str) -> dict[str, Any]
         "height": 0,
         "has_video": False,
         "has_audio": is_audio_file(p),
+        "audio_streams": [],
     }
     if not ffmpeg_path or not Path(ffmpeg_path).is_file() or not p.is_file():
         return info
@@ -393,6 +448,7 @@ def probe_media_info(media_path: Path | str, ffmpeg_path: str) -> dict[str, Any]
 
     has_video = False
     has_audio = False
+    audio_streams: list[dict[str, Any]] = []
     width = 0
     height = 0
     for line in text.splitlines():
@@ -401,6 +457,13 @@ def probe_media_info(media_path: Path | str, ffmpeg_path: str) -> dict[str, Any]
         low = line.lower()
         if "audio:" in low:
             has_audio = True
+            cm = _AUDIO_CODEC_RE.search(line)
+            codec = cm.group(1).lower() if cm else "unknown"
+            audio_streams.append({
+                "index": len(audio_streams),
+                "codec": codec,
+                "default": "(default)" in low,
+            })
         elif "video:" in low:
             # Ignore embedded album cover art in MP3/M4A/FLAC files
             if "attached pic" in low:
@@ -414,6 +477,7 @@ def probe_media_info(media_path: Path | str, ffmpeg_path: str) -> dict[str, Any]
 
     info["has_video"] = has_video
     info["has_audio"] = has_audio
+    info["audio_streams"] = audio_streams
     info["width"] = width
     info["height"] = height
     return info
@@ -513,11 +577,6 @@ def _run_ffmpeg_export(
                 on_log(line)
         proc.wait()
     except InterruptedError:
-        if output_path.is_file():
-            try:
-                output_path.unlink()
-            except Exception:
-                pass
         raise
     finally:
         _cleanup_proc(proc)
@@ -530,8 +589,6 @@ def _run_ffmpeg_export(
         detail = m.group(1) if m else tail[-300:]
         raise RuntimeError(f"FFmpeg 压制失败：{detail}")
 
-    if on_progress:
-        on_progress(1.0, "导出完成")
     return output_path
 
 
@@ -555,7 +612,12 @@ def burn_subtitles(
     video_p = Path(video_path)
     sub_p = Path(srt_or_ass_path)
     out_p = Path(output_path)
+    if paths_refer_to_same_file(video_p, out_p):
+        raise RuntimeError("输出路径不能与源视频文件相同")
     out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("导出已取消")
 
     probe = probe_media_info(video_p, ffmpeg_path)
     duration = float(probe.get("duration") or 0.0)
@@ -564,61 +626,73 @@ def burn_subtitles(
 
     temp_ass: Path | None = None
     try:
-        if soft_sub:
-            cmd = [
-                ffmpeg_path, "-y", "-hide_banner",
-                "-i", str(video_p),
-                "-i", str(sub_p),
-                "-c", "copy",
-                "-c:s", "mov_text",
-                "-metadata:s:s:0", "language=chi",
-                "-movflags", "+faststart",
-                str(out_p),
-            ]
-        else:
-            if sub_p.suffix.lower() == ".ass":
-                esc = _escape_ffmpeg_sub_path(sub_p)
-                vf = f"ass='{esc}'"
-            elif style is not None:
-                TMP_DIR.mkdir(parents=True, exist_ok=True)
-                temp_ass = TMP_DIR / f"burn_{os.getpid()}_{threading.get_ident()}_{int(time.time() * 1000)}.ass"
-                cues = parse_srt(sub_p)
-                write_ass(temp_ass, cues, style=style, play_res_x=play_w, play_res_y=play_h)
-                esc = _escape_ffmpeg_sub_path(temp_ass)
-                vf = f"ass='{esc}'"
+        audio_args = _build_mp4_audio_codec_args(probe, on_log=on_log)
+        with atomic_output(out_p, allow_empty=False, cancel_event=cancel_event) as tmp_out:
+            if soft_sub:
+                cmd = [
+                    ffmpeg_path, "-y", "-hide_banner",
+                    "-i", str(video_p),
+                    "-i", str(sub_p),
+                    "-map", "0:v:0",
+                    "-map", "0:a?",
+                    "-map", "1:s:0",
+                    "-c:v", "copy",
+                    *audio_args,
+                    "-c:s", "mov_text",
+                    "-metadata:s:s:0", "language=chi",
+                    "-movflags", "+faststart",
+                    str(tmp_out),
+                ]
             else:
-                esc = _escape_ffmpeg_sub_path(sub_p)
-                force_style = (
-                    f"FontName=Microsoft YaHei UI,FontSize={int(font_size)},"
-                    "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1"
-                )
-                vf = f"subtitles='{esc}':force_style='{force_style}'"
+                if sub_p.suffix.lower() == ".ass":
+                    esc = _escape_ffmpeg_sub_path(sub_p)
+                    vf = f"ass='{esc}'"
+                elif style is not None:
+                    TMP_DIR.mkdir(parents=True, exist_ok=True)
+                    temp_ass = TMP_DIR / f"burn_{os.getpid()}_{threading.get_ident()}_{int(time.time() * 1000)}.ass"
+                    cues = parse_srt(sub_p)
+                    write_ass(temp_ass, cues, style=style, play_res_x=play_w, play_res_y=play_h)
+                    esc = _escape_ffmpeg_sub_path(temp_ass)
+                    vf = f"ass='{esc}'"
+                else:
+                    esc = _escape_ffmpeg_sub_path(sub_p)
+                    force_style = (
+                        f"FontName=Microsoft YaHei UI,FontSize={int(font_size)},"
+                        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1"
+                    )
+                    vf = f"subtitles='{esc}':force_style='{force_style}'"
 
-            cmd = [
-                ffmpeg_path, "-y", "-hide_banner",
-                "-i", str(video_p),
-                "-vf", vf,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(int(crf)),
-                "-pix_fmt", "yuv420p",
-                "-c:a", "copy",
-                "-movflags", "+faststart",
-                str(out_p),
-            ]
+                cmd = [
+                    ffmpeg_path, "-y", "-hide_banner",
+                    "-i", str(video_p),
+                    "-map", "0:v:0",
+                    "-map", "0:a?",
+                    "-vf", vf,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", str(int(crf)),
+                    "-pix_fmt", "yuv420p",
+                    *audio_args,
+                    "-movflags", "+faststart",
+                    str(tmp_out),
+                ]
 
-        if on_log:
-            on_log(f"FFmpeg 导出视频（{'软字幕' if soft_sub else '硬压字幕'}）：{out_p.name}")
+            if on_log:
+                on_log(f"FFmpeg 导出视频（{'软字幕' if soft_sub else '硬压字幕'}）：{out_p.name}")
+            if on_progress:
+                on_progress(0.01, "正在封装软字幕…" if soft_sub else "正在压制硬字幕…")
+
+            _run_ffmpeg_export(
+                cmd,
+                output_path=tmp_out,
+                duration=duration,
+                label_prefix="封装软字幕" if soft_sub else "压制视频",
+                cancel_event=cancel_event,
+                on_log=on_log,
+                on_progress=on_progress,
+            )
+
         if on_progress:
-            on_progress(0.01, "正在封装软字幕…" if soft_sub else "正在压制硬字幕…")
-
-        return _run_ffmpeg_export(
-            cmd,
-            output_path=out_p,
-            duration=duration,
-            label_prefix="封装软字幕" if soft_sub else "压制视频",
-            cancel_event=cancel_event,
-            on_log=on_log,
-            on_progress=on_progress,
-        )
+            on_progress(1.0, "导出完成")
+        return out_p
     finally:
         if temp_ass and temp_ass.is_file():
             try:
@@ -645,7 +719,12 @@ def export_audio_video(
     audio_p = Path(audio_path)
     sub_p = Path(srt_or_ass_path)
     out_p = Path(output_path)
+    if paths_refer_to_same_file(audio_p, out_p):
+        raise RuntimeError("输出路径不能与源音频文件相同")
     out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("导出已取消")
 
     probe = probe_media_info(audio_p, ffmpeg_path)
     duration = float(probe.get("duration") or 0.0)
@@ -673,33 +752,40 @@ def export_audio_video(
             ass_target = temp_ass
 
         esc = _escape_ffmpeg_sub_path(ass_target)
-        cmd = [
-            ffmpeg_path, "-y", "-hide_banner",
-            "-f", "lavfi", "-i", "color=c=0x0E1117:s=1280x720:r=24",
-            "-i", str(audio_p),
-            "-vf", f"ass='{esc}'",
-            "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "20",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
-            "-shortest",
-            "-movflags", "+faststart",
-            str(out_p),
-        ]
+        with atomic_output(out_p, allow_empty=False, cancel_event=cancel_event) as tmp_out:
+            cmd = [
+                ffmpeg_path, "-y", "-hide_banner",
+                "-f", "lavfi", "-i", "color=c=0x0E1117:s=1280x720:r=24",
+                "-i", str(audio_p),
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-vf", f"ass='{esc}'",
+                "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "20",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+                "-shortest",
+                "-movflags", "+faststart",
+                str(tmp_out),
+            ]
 
-        if on_log:
-            on_log(f"FFmpeg 生成音频字幕视频（1280x720）：{out_p.name}")
+            if on_log:
+                on_log(f"FFmpeg 生成音频字幕视频（1280x720）：{out_p.name}")
+            if on_progress:
+                on_progress(0.01, "正在生成音频字幕视频…")
+
+            _run_ffmpeg_export(
+                cmd,
+                output_path=tmp_out,
+                duration=duration,
+                label_prefix="生成字幕视频",
+                cancel_event=cancel_event,
+                on_log=on_log,
+                on_progress=on_progress,
+            )
+
         if on_progress:
-            on_progress(0.01, "正在生成音频字幕视频…")
-
-        return _run_ffmpeg_export(
-            cmd,
-            output_path=out_p,
-            duration=duration,
-            label_prefix="生成字幕视频",
-            cancel_event=cancel_event,
-            on_log=on_log,
-            on_progress=on_progress,
-        )
+            on_progress(1.0, "导出完成")
+        return out_p
     finally:
         if temp_ass and temp_ass.is_file():
             try:

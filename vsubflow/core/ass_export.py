@@ -209,13 +209,23 @@ def write_ass(
     style: dict[str, Any] | None = None,
     play_res_x: int = 1920,
     play_res_y: int = 1080,
+    *,
+    cancel_event=None,
+    allow_empty: bool = False,
 ) -> Path:
-    """Write cues to a standards-compliant ASS v4+ file (UTF-8)."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
+    """Write cues atomically to a standards-compliant ASS v4+ file (UTF-8)."""
+    from .file_ops import atomic_write_text
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("导出已取消")
     content = build_ass_text(cues, style=style, play_res_x=play_res_x, play_res_y=play_res_y)
-    p.write_text(content, encoding="utf-8")
-    return p
+    return atomic_write_text(
+        path,
+        content,
+        encoding="utf-8",
+        allow_empty=allow_empty,
+        cancel_event=cancel_event,
+    )
 
 
 def format_lrc_time(seconds: float) -> str:
@@ -228,10 +238,18 @@ def format_lrc_time(seconds: float) -> str:
     return f"[{mins:02d}:{sec:02d}.{cs:02d}]"
 
 
-def write_lrc(path: str | Path, cues: list[Cue]) -> Path:
-    """Write cues to a standard [mm:ss.xx] LRC lyrics file (UTF-8)."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
+def write_lrc(
+    path: str | Path,
+    cues: list[Cue],
+    *,
+    cancel_event=None,
+    allow_empty: bool = False,
+) -> Path:
+    """Write cues atomically to a standard [mm:ss.xx] LRC lyrics file (UTF-8)."""
+    from .file_ops import atomic_write_text
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("导出已取消")
     lines: list[str] = []
     for cue in cues:
         ts = format_lrc_time(cue.start)
@@ -239,14 +257,28 @@ def write_lrc(path: str | Path, cues: list[Cue]) -> Path:
         for part in parts:
             lines.append(f"{ts}{part}")
     text = "\n".join(lines) + ("\n" if lines else "")
-    p.write_text(text, encoding="utf-8")
-    return p
+    return atomic_write_text(
+        path,
+        text,
+        encoding="utf-8",
+        allow_empty=allow_empty,
+        cancel_event=cancel_event,
+    )
 
 
-def write_txt(path: str | Path, cues: list[Cue], with_timestamps: bool = False) -> Path:
-    """Write cues to a plain UTF-8 text transcript (optionally with timestamps)."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
+def write_txt(
+    path: str | Path,
+    cues: list[Cue],
+    with_timestamps: bool = False,
+    *,
+    cancel_event=None,
+    allow_empty: bool = False,
+) -> Path:
+    """Write cues atomically to a plain UTF-8 text transcript (optionally with timestamps)."""
+    from .file_ops import atomic_write_text
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("导出已取消")
     blocks: list[str] = []
     for cue in cues:
         parts = [ln.strip() for ln in (cue.text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
@@ -262,5 +294,10 @@ def write_txt(path: str | Path, cues: list[Cue], with_timestamps: bool = False) 
             blocks.append("\n".join(parts))
     sep = "\n\n" if any("\n" in b for b in blocks) else "\n"
     text = sep.join(blocks) + ("\n" if blocks else "")
-    p.write_text(text, encoding="utf-8")
-    return p
+    return atomic_write_text(
+        path,
+        text,
+        encoding="utf-8",
+        allow_empty=allow_empty,
+        cancel_event=cancel_event,
+    )
