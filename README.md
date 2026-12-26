@@ -4,17 +4,17 @@
 
 <h1 align="center">VSubFlow</h1>
 
-<p align="center">  
-  **面向 Windows 的一体化 AI 音视频字幕转写、双语翻译、画面实时调样式、成片导出与桌面悬浮字幕工作台**  
-  
-  All-in-one Windows AI subtitle workbench: video \&amp; web audio transcription, bilingual translation, on-video WYSIWYG style studio, media export, and click-through desktop overlay.  
+<p align="center">
+  <strong>面向 Windows 的一体化 AI 音视频字幕转写、双语翻译、画面实时调样式、成片导出与桌面悬浮字幕工作台</strong><br />
+  All-in-one Windows AI subtitle workbench: video &amp; web audio transcription, bilingual translation, on-video WYSIWYG style studio, media export, and click-through desktop overlay.
 </p>
 
-<p align="center">  
-  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python\&logoColor=white" alt="Python 3.11+" />  
-  <img src="https://img.shields.io/badge/UI-PySide6%20Fluent-0078D4?logo=qt\&logoColor=white" alt="PySide6 Fluent" />  
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-00A4EF?logo=windows\&logoColor=white" alt="Windows 10/11" />  
-  <img src="https://img.shields.io/badge/License-GPL--3.0-E85D2A" alt="License GPL-3.0" />  
+<p align="center">
+  <a href="https://github.com/dazzl0/VSubFlow/actions/workflows/ci.yml"><img src="https://github.com/dazzl0/VSubFlow/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/UI-PySide6%20Fluent-0078D4?logo=qt&logoColor=white" alt="PySide6 Fluent" />
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-00A4EF?logo=windows&logoColor=white" alt="Windows 10/11" />
+  <img src="https://img.shields.io/badge/License-GPL--3.0-E85D2A" alt="License GPL-3.0" />
 </p>
 
 ## 为什么做这个工具
@@ -52,7 +52,7 @@
 
 ### 桌面悬浮字幕工坊 & 多格式成片导出
 
-<table><tr><td><img src="docs/screenshots/overlay-workshop.png" alt="Overlay Style Workshop" data-type="Image"></td><td><img src="docs/screenshots/export-dialog.png" alt="Export Media Dialog" data-type="Image"></td></tr></table>
+<table><tr><td><img src="docs/screenshots/overlay-workshop.png" alt="Overlay Style Workshop"></td><td><img src="docs/screenshots/export-dialog.png" alt="Export Media Dialog"></td></tr></table>
 
 ---
 
@@ -71,8 +71,8 @@
 ### 2. 三步启动
 
 ```powershell
-git clone https://github.com/your-username/vsubflow.git
-cd vsubflow
+git clone https://github.com/dazzl0/VSubFlow.git
+cd VSubFlow
 ```
 
 1. **双击运行 `setup.bat`**：自动创建 `.venv` 虚拟环境、安装依赖（包含 `yt-dlp`），并询问是否安装 NVIDIA CUDA 12 运行库。
