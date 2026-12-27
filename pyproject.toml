@@ -1,6 +1,6 @@
 [project]
 name = "vsubflow"
-version = "0.2.1"
+version = "0.3.0"
 description = "Modern pure-Python desktop subtitle workflow & floating subtitle overlay powered by PySide6, Fluent Widgets, faster-whisper, and GalTransl/OpenAI-compatible LLMs."
 readme = "README.md"
 license = {text = "GPL-3.0-only"}

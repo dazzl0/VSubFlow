@@ -1,6 +1,8 @@
 """Commercial Video/Audio Player with On-Video WYSIWYG Subtitle Canvas, Live Side Style Editor & Timeline."""
 from __future__ import annotations
 
+import copy
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPlainTextEdit,
     QSplitter,
     QStackedWidget,
@@ -44,7 +47,20 @@ from qfluentwidgets import (
 )
 
 from ...core.config import ConfigStore
-from ...core.srt import Cue, SubtitleIndex, format_short_time, write_srt
+from ...core.file_ops import atomic_commit_text_files, paths_refer_to_same_file
+from ...core.srt import Cue, SubtitleIndex, format_short_time, format_srt
+from ...core.task_store import build_updated_task_metadata_text
+from ...core.translation_state import (
+    STATE_FILENAME,
+    STATUS_FAILED,
+    STATUS_LABELS,
+    STATUS_MANUAL,
+    STATUS_OK,
+    STATUS_REVIEW,
+    TranslationState,
+    load_bound_translation_state,
+    serialize_translation_state,
+)
 from ..export_dialog import ExportMediaDialog
 from ..theme import attach_hover_tip, make_divider, make_info_tip, tokens
 from ..video_stage import VideoSubtitleStage
@@ -224,6 +240,9 @@ class PlayerPage(QWidget):
     offsetChanged = Signal(int)
     syncStyleToOverlayRequested = Signal(dict)
     openExportRequested = Signal()
+    partialRetranslateRequested = Signal(dict)
+    taskSummaryChanged = Signal(str)
+    documentContextChanged = Signal(int)
 
     def __init__(self, cfg_store: ConfigStore, parent=None) -> None:
         super().__init__(parent)
@@ -233,6 +252,19 @@ class PlayerPage(QWidget):
         self.index = SubtitleIndex()
         self._video_path = ""
         self._srt_path = ""
+        self._doc_instance_id = 0
+        self._doc_role = "unmanaged"
+        self._state_path: Path | None = None
+        self._translation_state: TranslationState | None = None
+        self._disk_cues: list[Cue] = []
+        self._disk_state: TranslationState | None = None
+        self._cue_statuses: dict[int, str] = {}
+        self._orig_texts: dict[int, str] = {}
+        self._cue_revisions: dict[int, int] = {}
+        self._dirty_cue_ids: set[int] = set()
+        self.last_partial_summary: dict[str, Any] = {}
+        self._only_failed = False
+        self._partial_running = False
         self._is_audio = False
         self._duration_ms = 0
         self._seeking = False
@@ -629,6 +661,32 @@ class PlayerPage(QWidget):
         self.search_edit.textChanged.connect(self._filter_cue_list)
         rl.addWidget(self.search_edit)
 
+        # Compact status & partial retranslation strip
+        st_row = QHBoxLayout()
+        st_row.setSpacing(6)
+        self.btn_filter_failed = PushButton("仅看失败 (0)")
+        self.btn_filter_failed.setCheckable(True)
+        self.btn_filter_failed.setVisible(False)
+        self.btn_filter_failed.setProperty("role", "link")
+        self.btn_filter_failed.toggled.connect(self._on_filter_failed_toggled)
+        st_row.addWidget(self.btn_filter_failed)
+        st_row.addStretch(1)
+
+        self.btn_retranslate_failed = PushButton("重译失败句")
+        self.btn_retranslate_failed.setProperty("role", "link")
+        self.btn_retranslate_failed.setEnabled(False)
+        attach_hover_tip(self.btn_retranslate_failed, "仅重译标记为失败的字幕，保留其余成功及人工校对内容")
+        self.btn_retranslate_failed.clicked.connect(self._request_retranslate_failed)
+        st_row.addWidget(self.btn_retranslate_failed)
+
+        self.btn_retranslate_one = PushButton("重译当前句")
+        self.btn_retranslate_one.setProperty("role", "link")
+        self.btn_retranslate_one.setEnabled(False)
+        attach_hover_tip(self.btn_retranslate_one, "重新翻译当前选中的单句字幕（若为人工校对行将弹出确认）")
+        self.btn_retranslate_one.clicked.connect(self._request_retranslate_current)
+        st_row.addWidget(self.btn_retranslate_one)
+        rl.addLayout(st_row)
+
         self.cue_list = QListWidget()
         self.cue_list.setWordWrap(True)
         self.cue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -757,6 +815,14 @@ class PlayerPage(QWidget):
                     f"border: 1px solid {t['border']}; border-radius: 6px; padding: 5px 10px; }}"
                     f"PushButton:hover {{ background-color: {t['surface_hover']}; color: {t['text']}; }}"
                 )
+        if hasattr(self, "cue_list"):
+            for row in range(self.cue_list.count()):
+                it = self.cue_list.item(row)
+                if it is None:
+                    continue
+                idx = it.data(CUE_INDEX_ROLE)
+                if isinstance(idx, int):
+                    self._apply_item_status_visual(it, idx + 1)
 
     def _emit_style_patch(self, patch: dict[str, Any]) -> None:
         if self._syncing_style:
@@ -895,12 +961,27 @@ class PlayerPage(QWidget):
         self.player.setPosition(target)
 
     def clear_subtitles(self) -> None:
+        self._doc_instance_id += 1
         self._srt_path = ""
+        self._doc_role = "unmanaged"
+        self._state_path = None
+        self._translation_state = None
+        self._disk_cues = []
+        self._disk_state = None
+        self._cue_statuses = {}
+        self._orig_texts = {}
+        self._cue_revisions = {}
+        self._dirty_cue_ids = set()
+        self.last_partial_summary = {}
+        self._only_failed = False
+        self.btn_filter_failed.setChecked(False)
         self.index.set_cues([])
         self._rebuild_cue_list()
         self.btn_save_srt.setEnabled(False)
+        self._refresh_status_controls()
         self.cue_count_label.setText("0 句")
         self.stage.set_subtitle("", "")
+        self.documentContextChanged.emit(self._doc_instance_id)
         self.cuesEdited.emit()
 
     def set_offset_ms(self, offset_ms: int) -> None:
@@ -958,15 +1039,91 @@ class PlayerPage(QWidget):
         p = Path(path)
         if not p.is_file():
             return 0
+        self._doc_instance_id += 1
         self._srt_path = str(p)
         count = self.index.load_file(p)
+        state, role, state_path = load_bound_translation_state(p, self.index.cues)
+        self._doc_role = role
+        self._state_path = state_path
+        self._cue_revisions = {}
+        self._dirty_cue_ids = set()
+        self.last_partial_summary = {}
+        if state is not None and len(state.cues) == count:
+            self._translation_state = state
+            self._disk_state = copy.deepcopy(state)
+            self._cue_statuses = {c.id: c.status for c in state.cues}
+            self._orig_texts = {c.id: c.orig_text for c in state.cues}
+        else:
+            self._translation_state = None
+            self._disk_state = None
+            self._cue_statuses = {}
+            self._orig_texts = {}
+        self._disk_cues = [Cue(start=c.start, end=c.end, text=c.text) for c in self.index.cues]
+        self._only_failed = False
+        self.btn_filter_failed.setChecked(False)
         self._rebuild_cue_list()
-        self.btn_save_srt.setEnabled(count > 0)
+        self._refresh_status_controls()
         self.cue_count_label.setText(f"{count} 句")
         self.cfg_store.set("last_srt", str(p), autosave=True)
+        self.documentContextChanged.emit(self._doc_instance_id)
         self.subtitleLoaded.emit(str(p))
         self._sync_sub_at(self.player.position() / 1000.0)
         return count
+
+    def _can_partial_retranslate(self) -> bool:
+        return (
+            self._translation_state is not None
+            and self._doc_role in ("bilingual", "zh")
+            and self._state_path is not None
+            and len(self.index.cues) > 0
+        )
+
+    def _apply_item_status_visual(self, item: QListWidgetItem, cid: int) -> None:
+        st = self._cue_statuses.get(cid, "")
+        if not st:
+            item.setForeground(QColor(tokens()["text"]))
+            item.setToolTip("")
+            return
+        t = tokens()
+        if st == STATUS_FAILED:
+            item.setForeground(QColor(t["err"]))
+        elif st == STATUS_MANUAL:
+            item.setForeground(QColor(t["info"]))
+        elif st == STATUS_REVIEW:
+            item.setForeground(QColor(t["warn"]))
+        else:
+            item.setForeground(QColor(t["text"]))
+        label = STATUS_LABELS.get(st, st)
+        item.setToolTip(f"#{cid} · {label}")
+
+    def _failed_cue_ids(self) -> list[int]:
+        return [
+            idx + 1
+            for idx in range(len(self.index.cues))
+            if self._cue_statuses.get(idx + 1) == STATUS_FAILED
+        ]
+
+    def _refresh_status_controls(self) -> None:
+        failed_ids = self._failed_cue_ids()
+        cnt = len(failed_ids)
+        can_partial = self._can_partial_retranslate()
+        self.btn_filter_failed.setText(f"仅看失败 ({cnt})")
+        self.btn_filter_failed.setVisible(cnt > 0 or self._only_failed)
+        has_cues = len(self.index.cues) > 0
+        self.btn_retranslate_failed.setEnabled((not self._partial_running) and can_partial and cnt > 0)
+        self.btn_retranslate_one.setEnabled((not self._partial_running) and can_partial and has_cues)
+        self.btn_save_srt.setEnabled((not self._partial_running) and has_cues)
+        if self._doc_role == "raw":
+            tip = "当前打开的是原文字幕副本（已保护），请打开译文文件或在转写页使用「仅重译」"
+        elif not can_partial and has_cues:
+            tip = "当前字幕未绑定任务译文状态，如需翻译请使用转写页「导入字幕翻译」新建任务"
+        else:
+            tip = "重新翻译当前选中的单句字幕（若为人工校对行将弹出确认）"
+        self.btn_retranslate_one.setToolTip(tip)
+
+    def _on_filter_failed_toggled(self, checked: bool) -> None:
+        self._only_failed = bool(checked)
+        self._filter_cue_list(self.search_edit.text())
 
     def _rebuild_cue_list(self) -> None:
         self._loading_list = True
@@ -976,10 +1133,11 @@ class PlayerPage(QWidget):
             item.setData(CUE_INDEX_ROLE, idx)
             item.setData(CUE_RAW_TEXT_ROLE, cue.text)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+            self._apply_item_status_visual(item, idx + 1)
             self.cue_list.addItem(item)
         self._loading_list = False
         self._active_cue_idx = -1
-        if self.search_edit.text().strip():
+        if self.search_edit.text().strip() or self._only_failed:
             self._filter_cue_list(self.search_edit.text())
         else:
             self.cue_count_label.setText(f"{len(self.index.cues)} 句")
@@ -991,18 +1149,22 @@ class PlayerPage(QWidget):
             item = self.cue_list.item(row)
             if item is None:
                 continue
+            idx = item.data(Qt.ItemDataRole.UserRole)
+            cid = idx + 1 if isinstance(idx, int) else -1
+            if self._only_failed and self._cue_statuses.get(cid) != STATUS_FAILED:
+                item.setHidden(True)
+                continue
             if not kw:
                 item.setHidden(False)
                 visible_count += 1
                 continue
-            idx = item.data(Qt.ItemDataRole.UserRole)
             cue_text = self.index.cues[idx].text.lower() if (isinstance(idx, int) and 0 <= idx < len(self.index.cues)) else ""
             matched = (kw in cue_text) or (kw in item.text().lower())
             item.setHidden(not matched)
             if matched:
                 visible_count += 1
         total = len(self.index.cues)
-        if kw:
+        if kw or self._only_failed:
             self.cue_count_label.setText(f"{visible_count}/{total} 句")
         else:
             self.cue_count_label.setText(f"{total} 句")
@@ -1044,13 +1206,322 @@ class PlayerPage(QWidget):
                 self._loading_list = False
         if candidate and candidate != old.text:
             self.index.cues[idx] = Cue(start=old.start, end=old.end, text=final_text)
+            cid = idx + 1
+            self._cue_revisions[cid] = self._cue_revisions.get(cid, 0) + 1
+            self._dirty_cue_ids.add(cid)
+            if self._translation_state is not None and 0 <= idx < len(self._translation_state.cues):
+                self._cue_statuses[cid] = STATUS_MANUAL
+                rec = self._translation_state.cues[idx]
+                rec.zh_text = self._extract_zh_line(final_text, rec.orig_text, self._translation_state.output_mode)
+                rec.status = STATUS_MANUAL
+                self._translation_state.refresh_summary()
+            self._apply_item_status_visual(item, cid)
+            self._refresh_status_controls()
             self._sync_sub_at(self.player.position() / 1000.0)
             self.cuesEdited.emit()
+
+    @staticmethod
+    def _extract_zh_line(cue_text: str, orig_text: str, output_mode: str) -> str:
+        raw = str(cue_text or "").strip()
+        if output_mode == "bilingual":
+            o = str(orig_text or "").replace("\n", " ").strip()
+            if o and raw.endswith(f"\n{o}"):
+                return raw[: -(len(o) + 1)].strip()
+            parts = raw.split("\n", 1)
+            return parts[0].strip()
+        return raw
+
+    def _build_retranslate_payload(self, target_ids: list[int]) -> dict[str, Any]:
+        out_mode = self._translation_state.output_mode if self._translation_state is not None else "zh-only"
+        orig_cues: list[Cue] = []
+        current_zh: list[str] = []
+        for idx, cue in enumerate(self.index.cues):
+            cid = idx + 1
+            orig = self._orig_texts.get(cid, "")
+            if not orig:
+                orig = cue.text.split("\n", 1)[0].strip()
+            orig_cues.append(Cue(start=cue.start, end=cue.end, text=orig))
+            current_zh.append(self._extract_zh_line(cue.text, orig, out_mode))
+        canonical = str(Path(self._srt_path).resolve(strict=False)) if self._srt_path else ""
+        ctx = {
+            "request_id": secrets.token_hex(4),
+            "doc_instance_id": self._doc_instance_id,
+            "srt_path": self._srt_path,
+            "canonical_path": canonical,
+            "task_id": self._translation_state.task_id if self._translation_state is not None else "",
+            "doc_role": self._doc_role,
+            "state_path": str(self._state_path) if self._state_path is not None else "",
+            "expected_revisions": {int(cid): self._cue_revisions.get(int(cid), 0) for cid in target_ids},
+        }
+        return {
+            "orig_cues": orig_cues,
+            "current_zh": current_zh,
+            "target_ids": list(target_ids),
+            "srt_path": self._srt_path,
+            "output_mode": out_mode,
+            "request_context": ctx,
+        }
+
+    def validate_partial_request(self, ctx: dict[str, Any] | None) -> tuple[bool, str]:
+        if not isinstance(ctx, dict) or not ctx:
+            return False, "缺少请求上下文"
+        if not self._can_partial_retranslate():
+            return False, "当前文档不支持就地局部重译"
+        if int(ctx.get("doc_instance_id", -1)) != self._doc_instance_id:
+            return False, "字幕已切换或重新打开，已丢弃旧的重译结果"
+        req_path = str(ctx.get("srt_path") or "")
+        if not req_path or not paths_refer_to_same_file(req_path, self._srt_path):
+            return False, "当前字幕文件已变化，已丢弃旧的重译结果"
+        req_role = str(ctx.get("doc_role") or "")
+        if req_role and req_role != self._doc_role:
+            return False, "字幕角色已变化，已丢弃旧的重译结果"
+        req_tid = str(ctx.get("task_id") or "")
+        cur_tid = self._translation_state.task_id if self._translation_state is not None else ""
+        if req_tid != cur_tid:
+            return False, "任务标识已变化，已丢弃旧的重译结果"
+        return True, ""
+
+    def _request_retranslate_failed(self) -> None:
+        if not self._can_partial_retranslate():
+            InfoBar.warning(
+                "当前文件不支持局部重译",
+                "请打开绑定了任务状态的译文文件（原文副本与外部 SRT 请通过转写页重译）",
+                duration=3000,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return
+        ids = self._failed_cue_ids()
+        if not ids:
+            InfoBar.info("没有失败句", "当前字幕没有待重译的失败条目", duration=2200, position=InfoBarPosition.TOP, parent=self)
+            return
+        self.partialRetranslateRequested.emit(self._build_retranslate_payload(ids))
+
+    def _request_retranslate_current(self) -> None:
+        if not self._can_partial_retranslate():
+            msg = (
+                "当前打开的是原文字幕副本，已禁止就地修改"
+                if self._doc_role == "raw"
+                else "当前字幕未绑定任务状态，请在转写页导入翻译或新建重译任务"
+            )
+            InfoBar.warning("无法局部重译", msg, duration=3200, position=InfoBarPosition.TOP, parent=self)
+            return
+        item = self.cue_list.currentItem()
+        if item is None:
+            InfoBar.warning("未选择字幕", "请先在列表中选中要重译的字幕行", duration=2200, position=InfoBarPosition.TOP, parent=self)
+            return
+        idx = item.data(CUE_INDEX_ROLE)
+        if not (isinstance(idx, int) and 0 <= idx < len(self.index.cues)):
+            return
+        cid = idx + 1
+        if self._cue_statuses.get(cid) == STATUS_MANUAL:
+            ans = QMessageBox.question(
+                self,
+                "确认重译人工校对行",
+                f"第 #{cid} 句已人工校对。\n\n继续重译将覆盖你的手动修改，是否确定？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self.partialRetranslateRequested.emit(self._build_retranslate_payload([cid]))
+
+    def set_partial_retranslate_running(self, running: bool) -> None:
+        self._partial_running = bool(running)
+        self._refresh_status_controls()
+
+    def _build_task_manifest_write(self, state: TranslationState) -> list[tuple[Path, str, bool]]:
+        if self._state_path is None or self._state_path.name != STATE_FILENAME:
+            return []
+        upd = build_updated_task_metadata_text(self._state_path.parent, state)
+        if upd is None:
+            return []
+        return [(upd[0], upd[1], False)]
+
+    def _commit_summary_refresh(self, state: TranslationState | None) -> None:
+        if state is None:
+            return
+        if state.task_id and self._state_path is not None and self._state_path.name == STATE_FILENAME:
+            self.cfg_store.update_recent_task_summary(
+                state.task_id,
+                failed_cue_ids=list(state.failed_cue_ids),
+                translation_status=state.translation_status,
+                autosave=True,
+            )
+            self.taskSummaryChanged.emit(state.task_id)
+
+    def apply_partial_retranslation(self, result: dict[str, Any]) -> int:
+        failed_ids = list(result.get("failed_ids") or [])
+        review_ids = list(result.get("review_ids") or [])
+        summary: dict[str, Any] = {
+            "applied": 0,
+            "skipped_edited": 0,
+            "failed": len(failed_ids),
+            "review": len(review_ids),
+            "stale": False,
+            "error": "",
+        }
+        self.last_partial_summary = summary
+
+        ctx = result.get("request_context")
+        if ctx:
+            ok, reason = self.validate_partial_request(ctx)
+            if not ok:
+                summary["stale"] = True
+                summary["error"] = reason
+                return 0
+        elif not self._can_partial_retranslate():
+            summary["error"] = "当前文档未绑定可写的译文状态"
+            return 0
+
+        updated_zh = result.get("updated_zh") or {}
+        statuses = result.get("statuses") or {}
+        expected_revs = ctx.get("expected_revisions") if isinstance(ctx, dict) else None
+
+        # Filter to ONLY genuinely succeeded cues that have NOT been edited since request launch
+        accepted_updates: dict[int, str] = {}
+        for cid_raw, new_zh in updated_zh.items():
+            try:
+                cid = int(cid_raw)
+            except (TypeError, ValueError):
+                continue
+            idx = cid - 1
+            if not (0 <= idx < len(self.index.cues)):
+                continue
+            st = str(statuses.get(cid_raw, statuses.get(cid, "")))
+            if st != STATUS_OK:
+                continue
+            zh_clean = str(new_zh or "").replace("\n", " ").strip()
+            if not zh_clean:
+                continue
+            if isinstance(expected_revs, dict) and cid in expected_revs:
+                if self._cue_revisions.get(cid, 0) != int(expected_revs[cid]):
+                    summary["skipped_edited"] += 1
+                    continue
+            accepted_updates[cid] = zh_clean
+
+        if not accepted_updates:
+            return 0
+
+        assert self._translation_state is not None and self._state_path is not None
+        out_mode = self._translation_state.output_mode
+
+        # Build disk candidate copies FIRST — never mutate live memory until transaction succeeds,
+        # and never auto-save unrelated dirty edits sitting in memory.
+        base_cues = (
+            [Cue(start=c.start, end=c.end, text=c.text) for c in self._disk_cues]
+            if len(self._disk_cues) == len(self.index.cues)
+            else [Cue(start=c.start, end=c.end, text=c.text) for c in self.index.cues]
+        )
+        cand_state = copy.deepcopy(self._disk_state if self._disk_state is not None else self._translation_state)
+        merged_by_cid: dict[int, str] = {}
+
+        for cid, zh_clean in accepted_updates.items():
+            idx = cid - 1
+            old_disk = base_cues[idx]
+            orig = self._orig_texts.get(cid, "")
+            if not orig and idx < len(cand_state.cues):
+                orig = cand_state.cues[idx].orig_text
+            orig_clean = str(orig or "").replace("\n", " ").strip()
+            if out_mode == "bilingual" and orig_clean and zh_clean and zh_clean != orig_clean:
+                merged = f"{zh_clean}\n{orig_clean}"
+            else:
+                merged = zh_clean or orig_clean or old_disk.text
+            merged_by_cid[cid] = merged
+            base_cues[idx] = Cue(start=old_disk.start, end=old_disk.end, text=merged)
+            if idx < len(cand_state.cues):
+                cand_state.cues[idx].zh_text = zh_clean
+                cand_state.cues[idx].status = STATUS_OK
+
+        if result.get("translation_model"):
+            cand_state.translation_model = str(result["translation_model"])
+        if result.get("translation_protocol"):
+            cand_state.translation_protocol = str(result["translation_protocol"])
+        cand_state.refresh_summary()
+
+        writes: list[tuple[Path, str, bool]] = [
+            (Path(self._srt_path), format_srt(base_cues), False),
+            (self._state_path, serialize_translation_state(cand_state), False),
+        ]
+        writes.extend(self._build_task_manifest_write(cand_state))
+
+        try:
+            atomic_commit_text_files(writes, encoding="utf-8")
+        except (RuntimeError, OSError) as exc:
+            summary["error"] = str(exc)
+            InfoBar.error("局部重译保存失败", f"已回滚原有内容，可稍后重试：{exc}", duration=5000, position=InfoBarPosition.TOP, parent=self)
+            return 0
+
+        # Transaction committed: NOW apply ONLY accepted_updates to live memory
+        self._disk_cues = base_cues
+        self._disk_state = copy.deepcopy(cand_state)
+        self._loading_list = True
+        try:
+            for cid, zh_clean in accepted_updates.items():
+                idx = cid - 1
+                old = self.index.cues[idx]
+                merged = merged_by_cid[cid]
+                self.index.cues[idx] = Cue(start=old.start, end=old.end, text=merged)
+                self._cue_statuses[cid] = STATUS_OK
+                self._cue_revisions[cid] = self._cue_revisions.get(cid, 0) + 1
+                self._dirty_cue_ids.discard(cid)
+                if idx < len(self._translation_state.cues):
+                    self._translation_state.cues[idx].zh_text = zh_clean
+                    self._translation_state.cues[idx].status = STATUS_OK
+
+            self._translation_state.translation_model = cand_state.translation_model
+            self._translation_state.translation_protocol = cand_state.translation_protocol
+            self._translation_state.refresh_summary()
+
+            for row in range(self.cue_list.count()):
+                it = self.cue_list.item(row)
+                if it is None:
+                    continue
+                r_idx = it.data(CUE_INDEX_ROLE)
+                if isinstance(r_idx, int) and (r_idx + 1) in accepted_updates:
+                    c = self.index.cues[r_idx]
+                    it.setData(CUE_RAW_TEXT_ROLE, c.text)
+                    it.setText(_format_cue_display(c.start, c.text))
+                    self._apply_item_status_visual(it, r_idx + 1)
+        finally:
+            self._loading_list = False
+
+        summary["applied"] = len(accepted_updates)
+        self._commit_summary_refresh(cand_state)
+        self._refresh_status_controls()
+        if self._only_failed and not self._failed_cue_ids():
+            self._only_failed = False
+            self.btn_filter_failed.setChecked(False)
+        self._filter_cue_list(self.search_edit.text())
+        self._sync_sub_at(self.player.position() / 1000.0)
+        self.cuesEdited.emit()
+        return len(accepted_updates)
 
     def _save_srt(self) -> None:
         if not self._srt_path:
             return
-        write_srt(self._srt_path, self.index.cues)
+        cand_cues = [Cue(start=c.start, end=c.end, text=c.text) for c in self.index.cues]
+        writes: list[tuple[Path, str, bool]] = [
+            (Path(self._srt_path), format_srt(cand_cues), True),
+        ]
+        cand_state: TranslationState | None = None
+        if self._translation_state is not None and self._state_path is not None:
+            cand_state = copy.deepcopy(self._translation_state)
+            cand_state.refresh_summary()
+            writes.append((self._state_path, serialize_translation_state(cand_state), False))
+            writes.extend(self._build_task_manifest_write(cand_state))
+
+        try:
+            atomic_commit_text_files(writes, encoding="utf-8")
+        except (RuntimeError, OSError) as exc:
+            InfoBar.error("保存失败", f"已回滚原有内容，未保存的修改仍保留在界面：{exc}", duration=5000, position=InfoBarPosition.TOP, parent=self)
+            return
+
+        self._disk_cues = cand_cues
+        self._dirty_cue_ids.clear()
+        if cand_state is not None:
+            self._disk_state = copy.deepcopy(cand_state)
+            self._commit_summary_refresh(cand_state)
         InfoBar.success("已保存", Path(self._srt_path).name, duration=2000, position=InfoBarPosition.TOP, parent=self)
 
     def toggle_play(self) -> None:
