@@ -88,8 +88,15 @@ class LlamaService:
             "log": self.log_text()[-1600:],
         }
 
-    def start(self, cfg: dict[str, Any] | None = None, timeout_sec: int = 120) -> tuple[bool, str]:
+    def start(
+        self,
+        cfg: dict[str, Any] | None = None,
+        timeout_sec: int = 120,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bool, str]:
         """Start llama-server (idempotent). Blocking — call from a worker thread."""
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "已取消启动本地翻译服务"
         if cfg and cfg.get("llama_port"):
             self.port = int(cfg["llama_port"])
 
@@ -167,6 +174,10 @@ class LlamaService:
 
             deadline = time.monotonic() + timeout_sec
             while time.monotonic() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.stop()
+                    self._last_error = "已取消启动本地翻译服务"
+                    return False, self._last_error
                 if proc.poll() is not None:
                     self._proc = None
                     self._last_error = f"llama-server 启动后退出（code={proc.returncode}），请查看日志"
@@ -175,7 +186,13 @@ class LlamaService:
                     self._model_id = self.fetch_model_id() or "galtransl"
                     self._push_log(f"服务已就绪：{self._model_id}")
                     return True, f"本地翻译服务已就绪（{self._model_id}）"
-                time.sleep(1.0)
+                if cancel_event is not None:
+                    if cancel_event.wait(1.0):
+                        self.stop()
+                        self._last_error = "已取消启动本地翻译服务"
+                        return False, self._last_error
+                else:
+                    time.sleep(1.0)
 
             self._last_error = f"启动超时（{timeout_sec}s），请查看日志"
             return False, self._last_error

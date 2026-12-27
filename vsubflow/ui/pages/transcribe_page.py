@@ -37,7 +37,10 @@ from qfluentwidgets import (
 )
 
 from ...core.config import ConfigStore
+from ...core.glossary import GlossaryStore
 from ...core.pipeline import TaskResult
+from ...core.translation_state import load_translation_state
+from ..glossary_dialog import GlossaryManagerDialog
 from ..theme import (
     StatusDot,
     attach_hover_tip,
@@ -73,6 +76,19 @@ _ASR_ITEMS = [
 
 _VIDEO_STEPS = ["获取视频", "语音识别", "字幕翻译", "导出完成"]
 _AUDIO_STEPS = ["获取音频", "语音识别", "字幕翻译", "导出完成"]
+
+_CTX_WINDOW_ITEMS = [
+    ("关闭 (0 句)", 0),
+    ("前 3 句", 3),
+    ("前 4 句 (推荐)", 4),
+    ("前 5 句", 5),
+]
+
+_PROTOCOL_ITEMS = [
+    ("自动选择", "auto"),
+    ("ID 编号对齐", "id_tagged"),
+    ("逐行兼容 (GalTransl)", "line_legacy"),
+]
 
 
 class _SniffWorker(QThread):
@@ -289,12 +305,16 @@ class TranscribePage(ScrollArea):
     exportRequested = Signal(str, str)
     burnVideoRequested = Signal(str, str)
     recentOpenRequested = Signal(str, str, bool)  # (media_path, srt_path, overlay_only)
+    importSrtTranslateRequested = Signal(dict)
+    recentRetranslateRequested = Signal(dict)
+    retranslateResultRequested = Signal(object)
 
     def __init__(self, cfg_store: ConfigStore, parent=None) -> None:
         super().__init__(parent)
         self.cfg_store = cfg_store
         self._last_result: TaskResult | None = None
         self._running = False
+        self._loading_adv = False
         self._current_step = -1
         self._media_mode: str = str(cfg_store.get("media_mode", "video") or "video")
         if self._media_mode not in ("video", "audio"):
@@ -360,6 +380,11 @@ class TranscribePage(ScrollArea):
         attach_hover_tip(self.btn_sniff, "从任意网页解析嵌入音频、播客直链或 HLS (.m3u8) 音轨")
         self.btn_sniff.clicked.connect(self._open_sniffer_dialog)
         mode_hdr.addWidget(self.btn_sniff)
+
+        self.btn_import_srt = PushButton(FluentIcon.DOCUMENT, "导入字幕翻译")
+        attach_hover_tip(self.btn_import_srt, "直接导入外部原文字幕 (.srt) 进行翻译，无需视频、不调用 Whisper")
+        self.btn_import_srt.clicked.connect(self._import_srt_translate)
+        mode_hdr.addWidget(self.btn_import_srt)
         input_sec.addLayout(mode_hdr)
 
         input_row = QHBoxLayout()
@@ -432,6 +457,88 @@ class TranscribePage(ScrollArea):
         ctx_row.addWidget(self.chk_reuse)
         input_sec.addLayout(ctx_row)
 
+        # Collapsible translation enhancement options (collapsed by default)
+        adv_hdr = QHBoxLayout()
+        adv_hdr.setSpacing(8)
+        self.btn_trans_adv_toggle = PushButton("▸ 翻译增强设置")
+        self.btn_trans_adv_toggle.setProperty("role", "link")
+        self.btn_trans_adv_toggle.clicked.connect(self._toggle_trans_adv)
+        adv_hdr.addWidget(self.btn_trans_adv_toggle)
+        adv_hdr.addWidget(
+            make_info_tip("可选配置主播术语表、滑动参考上下文与字幕 ID 对齐协议（默认自动适配）", self)
+        )
+        adv_hdr.addStretch(1)
+        input_sec.addLayout(adv_hdr)
+
+        self.trans_adv_panel = QWidget()
+        self.trans_adv_panel.setVisible(False)
+        adv_l = QHBoxLayout(self.trans_adv_panel)
+        adv_l.setContentsMargins(0, 2, 0, 2)
+        adv_l.setSpacing(14)
+
+        gl_col = QVBoxLayout()
+        gl_col.setSpacing(5)
+        gl_lbl = QLabel("主播术语表")
+        gl_lbl.setProperty("role", "muted")
+        gl_col.addWidget(gl_lbl)
+        gl_row = QHBoxLayout()
+        gl_row.setSpacing(6)
+        self.glossary_combo = ComboBox()
+        self.glossary_combo.currentIndexChanged.connect(self._save_trans_adv)
+        gl_row.addWidget(self.glossary_combo, 1)
+        self.btn_manage_glossary = PushButton("管理术语表…")
+        self.btn_manage_glossary.clicked.connect(self._open_glossary_dialog)
+        gl_row.addWidget(self.btn_manage_glossary)
+        gl_col.addLayout(gl_row)
+        adv_l.addLayout(gl_col, 2)
+
+        cw_col = QVBoxLayout()
+        cw_col.setSpacing(5)
+        cw_lbl = QLabel("滑动上下文")
+        cw_lbl.setProperty("role", "muted")
+        cw_col.addWidget(cw_lbl)
+        self.ctx_window_combo = ComboBox()
+        for label, val in _CTX_WINDOW_ITEMS:
+            self.ctx_window_combo.addItem(label, userData=val)
+        cw_raw = cfg_store.get("translation_context_window")
+        cw_val = 4 if cw_raw is None else int(cw_raw)
+        self._select_combo_int(self.ctx_window_combo, cw_val)
+        self.ctx_window_combo.currentIndexChanged.connect(self._save_trans_adv)
+        cw_col.addWidget(self.ctx_window_combo)
+        adv_l.addLayout(cw_col, 1)
+
+        pr_col = QVBoxLayout()
+        pr_col.setSpacing(5)
+        pr_lbl = QLabel("对齐协议")
+        pr_lbl.setProperty("role", "muted")
+        pr_col.addWidget(pr_lbl)
+        self.proto_combo = ComboBox()
+        for label, val in _PROTOCOL_ITEMS:
+            self.proto_combo.addItem(label, userData=val)
+        self._select_combo(self.proto_combo, str(cfg_store.get("translation_protocol", "auto") or "auto"))
+        attach_hover_tip(
+            self.proto_combo,
+            "自动：普通大模型用 ID 编号对齐，GalTransl/Sakura 自动用逐行兼容协议",
+        )
+        self.proto_combo.currentIndexChanged.connect(self._save_trans_adv)
+        pr_col.addWidget(self.proto_combo)
+        adv_l.addLayout(pr_col, 1)
+
+        cz_col = QVBoxLayout()
+        cz_col.setSpacing(5)
+        cz_lbl = QLabel("上下文内容")
+        cz_lbl.setProperty("role", "muted")
+        cz_col.addWidget(cz_lbl)
+        self.chk_ctx_zh = CheckBox("附带前文译文")
+        ci_raw = cfg_store.get("translation_context_include_zh")
+        self.chk_ctx_zh.setChecked(True if ci_raw is None else bool(ci_raw))
+        self.chk_ctx_zh.stateChanged.connect(self._save_trans_adv)
+        cz_col.addWidget(self.chk_ctx_zh)
+        adv_l.addLayout(cz_col)
+
+        input_sec.addWidget(self.trans_adv_panel)
+        self.refresh_glossary_options(select_id=str(cfg_store.get("active_glossary_id", "") or ""))
+
         root.addLayout(input_sec)
         root.addWidget(make_divider())
 
@@ -500,6 +607,11 @@ class TranscribePage(ScrollArea):
         self.btn_res_overlay = PushButton(FluentIcon.LAYOUT, "独立悬浮窗")
         self.btn_res_overlay.clicked.connect(self._on_res_overlay)
         ract.addWidget(self.btn_res_overlay)
+
+        self.btn_res_retranslate = PushButton(FluentIcon.SYNC, "仅重译")
+        attach_hover_tip(self.btn_res_retranslate, "保留原文字幕和时间轴，新建任务目录重新翻译")
+        self.btn_res_retranslate.clicked.connect(self._on_res_retranslate)
+        ract.addWidget(self.btn_res_retranslate)
 
         self.btn_res_dir = PushButton(FluentIcon.FOLDER_ADD, "打开输出目录")
         self.btn_res_dir.clicked.connect(self._open_output_dir)
@@ -658,6 +770,89 @@ class TranscribePage(ScrollArea):
                 return
 
     @staticmethod
+    def _select_combo_int(combo: ComboBox, value: int) -> None:
+        for i in range(combo.count()):
+            if combo.itemData(i) == value:
+                combo.setCurrentIndex(i)
+                return
+
+    def _toggle_trans_adv(self) -> None:
+        vis = not self.trans_adv_panel.isVisible()
+        self.trans_adv_panel.setVisible(vis)
+        self.btn_trans_adv_toggle.setText("▾ 收起翻译增强设置" if vis else "▸ 翻译增强设置")
+
+    def refresh_glossary_options(self, select_id: str | None = None) -> None:
+        cur_id = (
+            select_id
+            if select_id is not None
+            else str(self.glossary_combo.currentData() or self.cfg_store.get("active_glossary_id", "") or "")
+        )
+        self._loading_adv = True
+        try:
+            self.glossary_combo.clear()
+            self.glossary_combo.addItem("不使用术语表", userData="")
+            store = GlossaryStore(self.cfg_store.glossaries_path())
+            enabled = store.list_glossaries(enabled_only=True)
+            chosen_idx = 0
+            for idx, g in enumerate(enabled, start=1):
+                self.glossary_combo.addItem(f"{g.name}（{len(g.entries)}）", userData=g.id)
+                if cur_id and g.id == cur_id:
+                    chosen_idx = idx
+            self.glossary_combo.setCurrentIndex(chosen_idx)
+        finally:
+            self._loading_adv = False
+
+    def _current_trans_adv(self) -> dict[str, Any]:
+        cw_data = self.ctx_window_combo.currentData()
+        return {
+            "glossary_id": str(self.glossary_combo.currentData() or ""),
+            "context_window": 4 if cw_data is None else int(cw_data),
+            "context_include_zh": bool(self.chk_ctx_zh.isChecked()),
+            "translation_protocol": str(self.proto_combo.currentData() or "auto"),
+        }
+
+    def _save_trans_adv(self, *_args) -> None:
+        if self._loading_adv:
+            return
+        adv = self._current_trans_adv()
+        self.cfg_store.set("active_glossary_id", adv["glossary_id"], autosave=False)
+        self.cfg_store.set("translation_context_window", adv["context_window"], autosave=False)
+        self.cfg_store.set("translation_context_include_zh", adv["context_include_zh"], autosave=False)
+        self.cfg_store.set("translation_protocol", adv["translation_protocol"], autosave=True)
+
+    def _open_glossary_dialog(self) -> None:
+        cur_id = str(self.glossary_combo.currentData() or "")
+        dlg = GlossaryManagerDialog(self.cfg_store, initial_glossary_id=cur_id, parent=self)
+        dlg.exec()
+        if dlg.modified:
+            self.refresh_glossary_options(select_id=dlg.selected_glossary_id or cur_id)
+            self._save_trans_adv()
+
+    def _import_srt_translate(self) -> None:
+        if self._running:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择原文字幕 (.srt) 直接翻译",
+            "",
+            "SRT 字幕 (*.srt);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        self._save_trans_adv()
+        adv = self._current_trans_adv()
+        out_mode = str(self.mode_combo.currentData() or "bilingual")
+        if out_mode == "raw-only":
+            out_mode = "bilingual"
+        payload = {
+            "raw_srt_path": path,
+            "output_mode": out_mode,
+            "extra_info": self.extra_edit.text().strip(),
+            **adv,
+        }
+        self.importSrtTranslateRequested.emit(payload)
+
+    @staticmethod
     def _is_audio_path(path: str) -> bool:
         return Path(path).suffix.lower() in _AUDIO_EXTS
 
@@ -691,6 +886,7 @@ class TranscribePage(ScrollArea):
                 parent=self,
             )
             return
+        adv = self._current_trans_adv()
         payload = {
             "source": src,
             "media_mode": self._media_mode,
@@ -699,12 +895,17 @@ class TranscribePage(ScrollArea):
             "asr_model": self.asr_combo.currentData() or "small",
             "extra_info": self.extra_edit.text().strip(),
             "reuse_video": self.chk_reuse.isChecked(),
+            **adv,
         }
         self.cfg_store.set("media_mode", payload["media_mode"], autosave=False)
         self.cfg_store.set("language", payload["language"], autosave=False)
         self.cfg_store.set("output_mode", payload["output_mode"], autosave=False)
         self.cfg_store.set("asr_model", payload["asr_model"], autosave=False)
         self.cfg_store.set("extra_info", payload["extra_info"], autosave=False)
+        self.cfg_store.set("active_glossary_id", payload["glossary_id"], autosave=False)
+        self.cfg_store.set("translation_context_window", payload["context_window"], autosave=False)
+        self.cfg_store.set("translation_context_include_zh", payload["context_include_zh"], autosave=False)
+        self.cfg_store.set("translation_protocol", payload["translation_protocol"], autosave=False)
         self.cfg_store.set("reuse_video", payload["reuse_video"], autosave=True)
         self.startRequested.emit(payload)
 
@@ -716,6 +917,13 @@ class TranscribePage(ScrollArea):
         self.btn_cancel.setVisible(running)
         self.btn_pick.setEnabled(not running)
         self.btn_sniff.setEnabled(not running)
+        self.btn_import_srt.setEnabled(not running)
+        self.btn_trans_adv_toggle.setEnabled(not running)
+        self.btn_manage_glossary.setEnabled(not running)
+        self.glossary_combo.setEnabled(not running)
+        self.ctx_window_combo.setEnabled(not running)
+        self.chk_ctx_zh.setEnabled(not running)
+        self.proto_combo.setEnabled(not running)
         self.btn_mode_video.setEnabled(not running)
         self.btn_mode_audio.setEnabled(not running)
         self.url_edit.setEnabled(not running)
@@ -749,9 +957,17 @@ class TranscribePage(ScrollArea):
         self.state_dot.set_status("已完成", "ok")
 
         self.result_bar.setVisible(True)
-        is_audio = bool(getattr(res, "is_audio", False)) or self._is_audio_path(res.video_path)
+        is_audio = bool(getattr(res, "is_audio", False)) or (bool(res.video_path) and self._is_audio_path(res.video_path))
+        task_type = str(getattr(res, "task_type", "transcribe") or "transcribe")
         title = getattr(res, "title", "") or Path(res.primary_srt).name
-        tag = "[音频] " if is_audio else ""
+        if task_type == "srt_translate":
+            tag = "[字幕] "
+        elif task_type == "retranslate":
+            tag = "[重译] "
+        elif is_audio:
+            tag = "[音频] "
+        else:
+            tag = ""
         self.res_title.setText(f"{tag}{title}")
         if res.failed_translations > 0:
             self.res_dot.set_status(f"完成 (回退{res.failed_translations}句)", "warn")
@@ -765,6 +981,7 @@ class TranscribePage(ScrollArea):
         )
         has_media = bool(res.video_path and Path(res.video_path).is_file())
         self.btn_res_export.setEnabled(has_media or bool(res.primary_srt and Path(res.primary_srt).is_file()))
+        self.btn_res_retranslate.setEnabled(bool(res.raw_srt and Path(res.raw_srt).is_file()))
         self.refresh_recent_tasks()
 
     def show_error(self, msg: str) -> None:
@@ -806,7 +1023,13 @@ class TranscribePage(ScrollArea):
             rl.setContentsMargins(6, 7, 4, 7)
             rl.setSpacing(10)
 
-            badge = QLabel("音频" if is_audio else "视频")
+            badge_txt = "音频" if is_audio else "视频"
+            task_type = str(entry.get("task_type") or "")
+            if task_type == "srt_translate":
+                badge_txt = "字幕"
+            elif task_type == "retranslate":
+                badge_txt = "重译"
+            badge = QLabel(badge_txt)
             badge.setProperty("role", "badge")
             rl.addWidget(badge)
 
@@ -817,6 +1040,25 @@ class TranscribePage(ScrollArea):
             meta_parts = []
             if cues > 0:
                 meta_parts.append(f"{cues} 句")
+            failed_ids = entry.get("failed_cue_ids") or []
+            review_cnt = 0
+            tr_status = str(entry.get("translation_status") or "")
+            out_dir_str = str(entry.get("output_dir") or "").strip()
+            entry_tid = str(entry.get("task_id") or "").strip().lower()
+            if out_dir_str and entry_tid:
+                disk_state = load_translation_state(Path(out_dir_str))
+                if disk_state is not None and disk_state.task_id.strip().lower() == entry_tid:
+                    failed_ids = list(disk_state.failed_cue_ids)
+                    review_cnt = sum(1 for c in disk_state.cues if c.status == "review")
+                    tr_status = disk_state.translation_status
+            if isinstance(failed_ids, list) and failed_ids:
+                meta_parts.append(f"失败{len(failed_ids)}句")
+            elif tr_status == "failed":
+                meta_parts.append("翻译失败")
+            if review_cnt > 0:
+                meta_parts.append(f"待复核{review_cnt}句")
+            elif tr_status == "partial" and not failed_ids:
+                meta_parts.append("待复核")
             if ts:
                 meta_parts.append(ts)
             if meta_parts:
@@ -830,6 +1072,14 @@ class TranscribePage(ScrollArea):
                 lambda _c=False, m=media, s=srt: self.recentOpenRequested.emit(m, s, False)
             )
             rl.addWidget(btn_open)
+
+            btn_re = PushButton("仅重译")
+            btn_re.setProperty("role", "link")
+            attach_hover_tip(btn_re, "使用该任务保存的原文字幕新建目录重新翻译")
+            btn_re.clicked.connect(
+                lambda _c=False, e=dict(entry): self.recentRetranslateRequested.emit(e)
+            )
+            rl.addWidget(btn_re)
 
             btn_ov = PushButton("开悬浮窗")
             btn_ov.setProperty("role", "link")
@@ -878,6 +1128,10 @@ class TranscribePage(ScrollArea):
     def _on_res_export(self) -> None:
         if self._last_result:
             self.exportRequested.emit(self._last_result.video_path, self._last_result.primary_srt)
+
+    def _on_res_retranslate(self) -> None:
+        if self._last_result:
+            self.retranslateResultRequested.emit(self._last_result)
 
     def _open_output_dir(self) -> None:
         target = self._last_result.output_dir if self._last_result else str(self.cfg_store.output_dir())
